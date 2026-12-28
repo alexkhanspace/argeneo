@@ -60,7 +60,7 @@ export function GenerateDialog(props: GenerateDialogProps) {
         />
       )}
       {step === 'running' && <CookingAnimation ai={aiRequested} />}
-      {step === 'done' && result && <GenerationResult week={result} advice={props.advice} onClose={props.onClose} aiRequested={aiRequested} />}
+      {step === 'done' && result && <GenerationResult week={result} previous={props.week} advice={props.advice} onClose={props.onClose} aiRequested={aiRequested} />}
       {step === 'error' && (
         <div className="flex flex-col gap-5">
           <p className="rounded-2xl bg-danger-soft p-4 text-[15px] text-danger-ink" role="alert">
@@ -287,8 +287,34 @@ function CookingAnimation({ ai }: { ai: boolean }) {
 }
 
 /** Résultat : méthode, repas remplis, coût estimé, notes de génération. */
-function GenerationResult({ week, advice, onClose, aiRequested }: { week: WeekDetail; advice: BudgetAdvice | undefined; onClose: () => void; aiRequested: boolean }) {
+/** Nombre de repas dont le contenu a changé entre deux versions de la semaine. */
+function countChangedMeals(before: WeekDetail, after: WeekDetail): { changed: number; hadMenu: boolean } {
+  const prev = new Map(before.days.flatMap((d) => d.meals).map((m) => [m.id, m]));
+  let changed = 0;
+  let hadMenu = false;
+  for (const m of after.days.flatMap((d) => d.meals)) {
+    const p = prev.get(m.id);
+    if (p?.recipe || p?.kind === 'leftovers') hadMenu = true;
+    if (!p || p.recipe?.id !== m.recipe?.id || p.kind !== m.kind || p.titleOverride !== m.titleOverride) changed++;
+  }
+  return { changed, hadMenu };
+}
+
+function GenerationResult({
+  week,
+  previous,
+  advice,
+  onClose,
+  aiRequested,
+}: {
+  week: WeekDetail;
+  previous: WeekDetail;
+  advice: BudgetAdvice | undefined;
+  onClose: () => void;
+  aiRequested: boolean;
+}) {
   const stats = weekStats(week);
+  const diff = countChangedMeals(previous, week);
   const notes = splitNotes(week.generationNotes);
   return (
     <div className="flex flex-col gap-5">
@@ -305,7 +331,17 @@ function GenerationResult({ week, advice, onClose, aiRequested }: { week: WeekDe
         <Badge tone="basil" icon={<CalendarCheck2 />} size="md">
           {stats.planned}/{stats.total} repas planifiés
         </Badge>
+        {diff.hadMenu && diff.changed > 0 && (
+          <Badge tone="tomato" icon="🔄" size="md">
+            {diff.changed} {diff.changed > 1 ? 'repas changés' : 'repas changé'}
+          </Badge>
+        )}
       </div>
+      {diff.hadMenu && diff.changed === 0 && (
+        <p className="rounded-2xl bg-saffron-soft p-3 text-[13px] text-saffron-ink" role="status">
+          Même menu qu’avant{NBSP}: toutes vos recettes adaptées à ces repas sont déjà utilisées. Ajoutez quelques recettes (ou le pack de démarrage) pour plus de variété.
+        </p>
+      )}
       {aiRequested && week.generatedBy !== 'gemini' && (
         <p className="rounded-2xl bg-saffron-soft p-3 text-[13px] text-saffron-ink" role="status">
           L’assistant IA n’a pas pu répondre{NBSP}: Kourses a composé le menu sans IA, à partir de vos recettes. Vous pourrez réessayer plus tard.

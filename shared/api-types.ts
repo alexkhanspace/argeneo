@@ -59,6 +59,8 @@ export type DietCode =
   | 'vegan'
   | 'pescetarien'
   | 'sans_porc'
+  | 'sans_poisson'
+  | 'sans_fruits_de_mer'
   | 'halal'
   | 'sans_gluten'
   | 'sans_lactose'

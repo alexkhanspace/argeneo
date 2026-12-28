@@ -439,6 +439,18 @@ function geminiFailureMessage(err: unknown): string {
   return 'réponse inexploitable';
 }
 
+/** Graine non nulle dérivée d'un menu (repas → recette). */
+function menuSeed(menu: Record<string, string>): number {
+  let h = 2166136261;
+  for (const k of Object.keys(menu).sort()) {
+    for (const c of `${k}=${menu[k]};`) {
+      h ^= c.charCodeAt(0);
+      h = Math.imul(h, 16777619);
+    }
+  }
+  return ((h >>> 0) % 1_000_000) + 1;
+}
+
 export interface GenerateOptions {
   gemini?: GeminiClient;
   log?: FastifyBaseLogger;
@@ -576,12 +588,21 @@ export async function generateWeek(db: Db, householdId: Uuid, userId: Uuid | nul
   let heuristicAssignments: HeuristicAssignment[] = [];
   let heuristicNotes = '';
   if (remaining.length) {
+    // Régénération : la recette actuelle de chaque repas est pénalisée et une graine de variation
+    // départage les recettes proches : un autre menu à chaque clic quand c'est possible.
+    const previousRecipeByMeal: Record<Uuid, Uuid> = {};
+    for (const t of targets) if (t.recipe_id) previousRecipeByMeal[t.id] = t.recipe_id;
+    const regenerating = Object.keys(previousRecipeByMeal).length > 0;
     const h = planWeekHeuristic({
       today,
       recipes: data.plannerRecipes,
       slots: remaining,
       fixed: [...fixed, ...acceptedAsFixed],
       recentUse: data.recentUse,
+      // Graine tirée du menu actuel : chaque régénération part du menu affiché et en propose un
+      // autre, de façon reproductible (mêmes données → même proposition).
+      variationSeed: regenerating ? menuSeed(previousRecipeByMeal) : 0,
+      previousRecipeByMeal,
       budgetRemainingCents: budgetRemaining == null ? null : budgetRemaining - acceptedCost,
       expiring: expiringLeft,
       plannedLeftovers,

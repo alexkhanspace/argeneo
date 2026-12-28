@@ -55,6 +55,8 @@ export const DIETS: (RefItem<DietCode> & { excludes: DietFlag[] })[] = [
   { code: 'vegan', label: 'Végan', emoji: '🌱', excludes: ['viande', 'porc', 'boeuf', 'volaille', 'agneau', 'poisson', 'fruits_de_mer', 'oeuf', 'laitier', 'miel'] },
   { code: 'pescetarien', label: 'Pescétarien', emoji: '🐠', excludes: ['viande', 'porc', 'boeuf', 'volaille', 'agneau'] },
   { code: 'sans_porc', label: 'Sans porc', emoji: '🚫🐖', excludes: ['porc'] },
+  { code: 'sans_poisson', label: 'Sans poisson', emoji: '🚫🐟', excludes: ['poisson'] },
+  { code: 'sans_fruits_de_mer', label: 'Sans fruits de mer', emoji: '🚫🦐', excludes: ['fruits_de_mer'] },
   { code: 'halal', label: 'Halal', emoji: '☪️', excludes: ['porc', 'alcool'] },
   { code: 'sans_gluten', label: 'Sans gluten', emoji: '🚫🌾', excludes: ['gluten'] },
   { code: 'sans_lactose', label: 'Sans lactose', emoji: '🚫🥛', excludes: ['laitier'] },

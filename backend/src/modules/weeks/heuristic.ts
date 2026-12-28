@@ -88,7 +88,29 @@ export interface HeuristicInput {
   plannedLeftovers?: boolean;
   /** Recettes à ne pas proposer (ex. recette actuelle d'un repas à changer). */
   excludeRecipeIds?: Uuid[];
+  /**
+   * Régénération : graine de variation (0 = aucune) et recette actuelle de chaque repas.
+   * La même recette au même repas est pénalisée et une petite variation déterministe départage
+   * les recettes proches, pour qu'un nouveau clic propose un autre menu.
+   */
+  variationSeed?: number;
+  previousRecipeByMeal?: Record<Uuid, Uuid>;
 }
+
+/** Variation déterministe dans [0, 1) pour (graine, recette, repas). */
+function variationOf(seed: number, recipeId: string, mealId: string): number {
+  let h = 2166136261 ^ seed;
+  for (const c of `${recipeId}|${mealId}`) {
+    h ^= c.charCodeAt(0);
+    h = Math.imul(h, 16777619);
+  }
+  return ((h >>> 0) % 10_000) / 10_000;
+}
+
+/** Pénalité pour reproposer la recette actuelle d'un repas lors d'une régénération. */
+const SAME_MEAL_PENALTY = 3;
+/** Amplitude de la variation entre recettes de score proche. */
+const VARIATION_AMPLITUDE = 2.5;
 
 export interface HeuristicAssignment {
   mealId: Uuid;
@@ -362,6 +384,10 @@ export function planWeekHeuristic(input: HeuristicInput): HeuristicResult {
     for (const r of recipes) {
       if (used.has(r.id) || exclude.has(r.id) || !eligible(r, s)) continue;
       const d = scoreRecipe(r, s, state);
+      if (input.variationSeed) {
+        if (input.previousRecipeByMeal?.[s.mealId] === r.id) d.score -= SAME_MEAL_PENALTY;
+        d.score += variationOf(input.variationSeed, r.id, s.mealId) * VARIATION_AMPLITUDE;
+      }
       if (!best || d.score > best.d.score) best = { r, d };
     }
 

@@ -380,7 +380,7 @@ describe('génération heuristique (sans Gemini)', () => {
     expect(ev.at(-1)?.payload).toMatchObject({ weekStart: W(2), generatedBy: 'heuristic', mealCount: 14 });
   });
 
-  it('déterministe : régénérer donne le même menu ; les repas verrouillés sont conservés', async () => {
+  it('régénérer propose un autre menu ; les repas verrouillés sont conservés', async () => {
     const before = allMeals(await week(W(2)));
     const locked = before[3];
     await owner.patch(`/api/meals/${locked.id}`, { locked: true });
@@ -388,9 +388,11 @@ describe('génération heuristique (sans Gemini)', () => {
     const second = allMeals(((await owner.post(`/api/weeks/${W(2)}/generate`, {})).json() as WeekDetail));
     expect(first.find((m) => m.id === locked.id)?.recipe?.id).toBe(locked.recipe?.id);
     expect(second.find((m) => m.id === locked.id)?.recipe?.id).toBe(locked.recipe?.id);
-    expect(second.map((m) => m.recipe?.id)).toEqual(first.map((m) => m.recipe?.id));
+    // Un nouveau clic change le menu (variation), sans doublon dans la semaine.
+    const changed = second.filter((m, i) => m.recipe?.id !== first[i].recipe?.id).length;
+    expect(changed).toBeGreaterThan(0);
     expect(new Set(second.map((m) => m.recipe?.id)).size).toBe(14);
-    // mealIds : seulement ce repas (même verrouillé)
+    // mealIds : seulement ce repas (même verrouillé) ; les autres ne bougent pas.
     const only: WeekDetail = (await owner.post(`/api/weeks/${W(2)}/generate`, { mealIds: [locked.id], useAi: false })).json();
     expect(allMeals(only).filter((m) => m.id !== locked.id).map((m) => m.recipe?.id)).toEqual(second.filter((m) => m.id !== locked.id).map((m) => m.recipe?.id));
   });
