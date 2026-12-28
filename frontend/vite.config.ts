@@ -42,8 +42,9 @@ export default defineConfig({
         navigateFallback: '/index.html',
         navigateFallbackDenylist: [/^\/api\//],
         globPatterns: ['**/*.{js,css,html,svg,png,woff2}'],
-        // Sous-ensembles de polices inutiles en français (gardés en ligne, pas pré-cachés).
-        globIgnores: ['**/*-vietnamese-*.woff2', '**/*-cyrillic*.woff2', '**/*-greek*.woff2'],
+        // Sous-ensembles de polices inutiles en français (gardés en ligne, pas pré-cachés) et
+        // générateur de PDF (≈ 1,3 Mo, chargé seulement au clic).
+        globIgnores: ['**/*-vietnamese-*.woff2', '**/*-cyrillic*.woff2', '**/*-greek*.woff2', '**/generate-*.js'],
         maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
         cleanupOutdatedCaches: true,
         // Hors ligne en magasin : les dernières réponses GET utiles restent consultables 24 h.

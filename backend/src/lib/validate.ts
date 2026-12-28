@@ -12,9 +12,9 @@ export function parse<S extends ZodTypeAny>(schema: S, data: unknown): z.infer<S
   if (result.success) return result.data;
   const fields = result.error.issues.map((i) => {
     const where = i.path.length ? i.path.join('.') : 'requête';
-    return `${where} : ${i.message}`;
+    return `${where}\u00a0: ${i.message}`;
   });
-  throw badRequest(`Données invalides (${fields.slice(0, 5).join(' ; ')}).`, result.error.issues);
+  throw badRequest(`Données invalides (${fields.slice(0, 5).join('\u202f; ')}).`, result.error.issues);
 }
 
 // --- Briques réutilisables ----------------------------------------------------

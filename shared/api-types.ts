@@ -186,6 +186,12 @@ export interface RegisterRequest {
   householdName?: string;
   /** Comptes suivants : code d'invitation du foyer (obligatoire dès qu'un compte existe). */
   inviteCode?: string;
+  /**
+   * Invitation à créer SON PROPRE foyer (émise par l'administrateur, lien
+   * /bienvenue?invitation=CODE) : crée un nouveau foyer séparé dont le compte est owner.
+   * `householdName` est alors obligatoire. Incompatible avec `inviteCode` (400).
+   */
+  householdInviteCode?: string;
 }
 
 export interface LoginRequest {
@@ -198,6 +204,11 @@ export interface UserDto {
   email: string;
   displayName: string;
   role: 'owner' | 'member';
+  /**
+   * Administrateur de la plateforme (invitations à créer un foyer, import du catalogue
+   * Leclerc partagé). Renseigné par /auth/me, /auth/login et /auth/register.
+   */
+  isAdmin?: boolean;
 }
 
 export interface HouseholdSettings {
@@ -243,6 +254,48 @@ export interface UpdateHouseholdRequest {
   mealSlots?: MealSlot[];
   /** Fusionné avec les réglages existants. */
   settings?: Partial<HouseholdSettings>;
+}
+
+// --- Invitations à créer un foyer (module `invites`, administrateur) ---------
+
+/** pending = utilisable ; used = un foyer a été créé ; expired ; revoked = annulée par l'admin. */
+export type HouseholdInviteStatus = 'pending' | 'used' | 'expired' | 'revoked';
+
+export interface HouseholdInviteDto {
+  id: Uuid;
+  /** 10 caractères lisibles (sans 0/O/1/I). */
+  code: string;
+  /** Lien à partager : KOURSES_PUBLIC_URL + /bienvenue?invitation=CODE. */
+  url: string;
+  inviteeName: string | null;
+  inviteeEmail: string | null;
+  note: string | null;
+  status: HouseholdInviteStatus;
+  createdAt: IsoDateTime;
+  expiresAt: IsoDateTime;
+  usedAt: IsoDateTime | null;
+  revokedAt?: IsoDateTime | null;
+  /** Nom du foyer créé avec l'invitation (si utilisée). */
+  householdName: string | null;
+}
+
+/** POST /invites (admin). */
+export interface CreateHouseholdInviteRequest {
+  inviteeName?: string | null;
+  inviteeEmail?: string | null;
+  note?: string | null;
+  /** Durée de validité en jours (1–90, défaut 30). */
+  expiresInDays?: number;
+}
+
+/** GET /auth/invitation/:code (public) : n'en dit pas plus que nécessaire. */
+export interface InvitationCheckResponse {
+  valid: boolean;
+  /** Prénom de la personne qui invite (null si code inconnu). */
+  inviterName: string | null;
+  /** Prénom du proche invité, s'il a été renseigné. */
+  inviteeName: string | null;
+  reason?: 'expired' | 'used' | 'revoked' | 'unknown';
 }
 
 export interface PersonInput {
@@ -1222,7 +1275,9 @@ export type EventType =
   | 'voice_command'
   | 'memory_added'
   | 'expense_added'
-  | 'catalog_imported';
+  | 'catalog_imported'
+  | 'invite_created'
+  | 'invite_used';
 
 export interface EventDto {
   id: number;

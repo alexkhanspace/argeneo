@@ -1,4 +1,5 @@
 import { Suspense, useCallback, useEffect, useState, type ComponentType } from 'react';
+import { clearShoppingOfflineData } from '@/api/queries/shopping';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { motion, MotionConfig } from 'motion/react';
 import { toast } from 'sonner';
@@ -92,6 +93,12 @@ function useLogoutFlow() {
       }
     } catch {
       // Cache Storage indisponible : rien à nettoyer.
+    }
+    // Copie hors ligne de la liste de courses et file d'attente : rien ne reste sur l'appareil.
+    try {
+      clearShoppingOfflineData();
+    } catch {
+      // stockage local indisponible
     }
     try {
       await logout.mutateAsync();

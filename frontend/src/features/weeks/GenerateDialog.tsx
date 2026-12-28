@@ -1,0 +1,340 @@
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
+import { CalendarCheck2, RefreshCw, Sparkles, Wand2 } from 'lucide-react';
+import type { BudgetAdvice, HouseholdSettings, Uuid, WeekDetail } from '@shared/api-types';
+import { ApiError, errorMessage } from '@/api/client';
+import { useGenerateWeek } from '@/api/queries/weeks';
+import { Badge, BudgetGauge, Button, Chip, Dialog, Field, Input, NumberStepper, SegmentedControl, Switch, Textarea } from '@/components/ui';
+import { cn } from '@/lib/cn';
+import { formatEuros, formatWeekRange, NBSP, plural, todayIso } from '@/lib/format';
+import { allMeals, INSTRUCTION_EXAMPLES, isToPlan, splitNotes, weekSlots, weekStats } from './meta';
+
+export interface GenerateDialogProps {
+  open: boolean;
+  onClose: () => void;
+  week: WeekDetail;
+  settings: HouseholdSettings | undefined;
+  householdBudgetCents: number | null;
+  aiConfigured: boolean;
+  advice: BudgetAdvice | undefined;
+}
+
+type Step = 'form' | 'running' | 'done' | 'error';
+
+/** Délai minimal de l'animation (évite un clignotement quand l'heuristique répond en 50 ms). */
+const MIN_ANIMATION_MS = 1400;
+
+/**
+ * Dialogue « Générer la semaine » : consignes, budget, nouveautés ; animation puis résultat.
+ * Monter avec une `key` renouvelée à chaque ouverture pour repartir du formulaire.
+ */
+export function GenerateDialog(props: GenerateDialogProps) {
+  const [step, setStep] = useState<Step>('form');
+  const [result, setResult] = useState<WeekDetail | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [aiRequested, setAiRequested] = useState(false);
+  const close = () => {
+    if (step === 'running') return;
+    props.onClose();
+  };
+  const title = step === 'running' ? 'On compose votre semaine…' : step === 'done' ? 'Votre semaine est prête' : step === 'error' ? 'La génération a échoué' : 'Générer la semaine';
+  const description = step === 'form' ? `Semaine du ${formatWeekRange(props.week.startDate)} : Kourses remplit les repas à venir à partir de vos recettes, de vos goûts et de votre budget.` : undefined;
+
+  return (
+    <Dialog open={props.open} onClose={close} title={title} description={description} emoji={step === 'done' ? '🎉' : step === 'error' ? '😕' : step === 'form' ? '🪄' : undefined} dismissible={step !== 'running'} size="md">
+      {step === 'form' && (
+        <GenerateForm
+          {...props}
+          onStart={(ai) => {
+            setAiRequested(ai);
+            setStep('running');
+          }}
+          onDone={(week) => {
+            setResult(week);
+            setStep('done');
+          }}
+          onError={(message) => {
+            setError(message);
+            setStep('error');
+          }}
+        />
+      )}
+      {step === 'running' && <CookingAnimation ai={aiRequested} />}
+      {step === 'done' && result && <GenerationResult week={result} advice={props.advice} onClose={props.onClose} aiRequested={aiRequested} />}
+      {step === 'error' && (
+        <div className="flex flex-col gap-5">
+          <p className="rounded-2xl bg-danger-soft p-4 text-[15px] text-danger-ink" role="alert">
+            {error}
+          </p>
+          <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+            <Button variant="ghost" onClick={props.onClose}>
+              Fermer
+            </Button>
+            <Button variant="outline" leftIcon={<RefreshCw />} onClick={() => setStep('form')}>
+              Modifier et réessayer
+            </Button>
+          </div>
+        </div>
+      )}
+    </Dialog>
+  );
+}
+
+interface FormProps extends GenerateDialogProps {
+  onStart: (ai: boolean) => void;
+  onDone: (week: WeekDetail) => void;
+  onError: (message: string) => void;
+}
+
+function parseEuros(text: string): number | null | 'invalid' {
+  const t = text.trim().replace(/\s/g, '').replace('€', '').replace(',', '.');
+  if (!t) return null;
+  const n = Number(t);
+  if (!Number.isFinite(n) || n < 0 || n > 10_000) return 'invalid';
+  return Math.round(n * 100);
+}
+
+function GenerateForm({ week, settings, householdBudgetCents, aiConfigured, advice, onClose, onStart, onDone, onError }: FormProps) {
+  const today = todayIso();
+  const generate = useGenerateWeek();
+  const stats = weekStats(week);
+  const initialBudget = week.budgetCents ?? householdBudgetCents;
+  const [budgetText, setBudgetText] = useState(initialBudget !== null ? String(initialBudget / 100).replace('.', ',') : '');
+  const [budgetError, setBudgetError] = useState<string | null>(null);
+  const [instructions, setInstructions] = useState('');
+  const [newMax, setNewMax] = useState(Math.min(7, Math.max(0, settings?.newRecipesPerWeek ?? 1)));
+  const [keepLocked, setKeepLocked] = useState(true);
+  const [useAi, setUseAi] = useState(aiConfigured);
+
+  const slots = useMemo(() => new Set(weekSlots(week)), [week]);
+  const upcoming = useMemo(() => allMeals(week).filter((m) => slots.has(m.slot) && m.status === 'planned' && m.date >= today), [week, slots, today]);
+  const emptyIds: Uuid[] = upcoming.filter(isToPlan).map((m) => m.id);
+  const fillableAll = upcoming.filter((m) => !(keepLocked && m.locked));
+  const replaced = fillableAll.filter((m) => !isToPlan(m)).length;
+  const [scope, setScope] = useState<'all' | 'empty'>(emptyIds.length > 0 && replaced > 0 ? 'empty' : 'all');
+  const showScope = emptyIds.length > 0 && replaced > 0;
+  const targetCount = scope === 'empty' && showScope ? emptyIds.length : fillableAll.length;
+
+  const addExample = (text: string) => {
+    setInstructions((cur) => {
+      const t = cur.trim();
+      if (t.toLocaleLowerCase('fr-FR').includes(text.toLocaleLowerCase('fr-FR'))) return cur;
+      return t ? `${t.replace(/[.;,]$/, '')}, ${text.charAt(0).toLocaleLowerCase('fr-FR')}${text.slice(1)}` : text;
+    });
+  };
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    const budget = parseEuros(budgetText);
+    if (budget === 'invalid') {
+      setBudgetError('Indiquez un montant entre 0 et 10 000 €.');
+      return;
+    }
+    onStart(aiConfigured && useAi);
+    const started = Date.now();
+    try {
+      const res = await generate.mutateAsync({
+        start: week.startDate,
+        request: {
+          budgetCents: budget,
+          instructions: instructions.trim() || undefined,
+          keepLocked,
+          newRecipesMax: newMax,
+          useAi: aiConfigured ? useAi : false,
+          mealIds: scope === 'empty' && showScope ? emptyIds : undefined,
+        },
+      });
+      const wait = MIN_ANIMATION_MS - (Date.now() - started);
+      if (wait > 0) await new Promise((r) => window.setTimeout(r, wait));
+      onDone(res);
+    } catch (err) {
+      const wait = 600 - (Date.now() - started);
+      if (wait > 0) await new Promise((r) => window.setTimeout(r, wait));
+      onError(err instanceof ApiError && err.status === 409 ? `${err.message} Tous les repas à venir sont déjà fixés (verrouillés, cuisinés ou passés).` : errorMessage(err));
+    }
+  };
+
+  return (
+    <form onSubmit={submit} className="flex flex-col gap-5">
+      {showScope && (
+        <Field label="Repas à remplir">
+          <SegmentedControl
+            aria-label="Repas à remplir"
+            value={scope}
+            onChange={setScope}
+            fullWidth
+            options={[
+              { value: 'empty', label: `Les vides (${emptyIds.length})` },
+              { value: 'all', label: `Tous à venir (${fillableAll.length})` },
+            ]}
+          />
+        </Field>
+      )}
+
+      <Field label="Consignes pour cette semaine" optional hint="Kourses en tient compte en plus de vos consignes permanentes.">
+        <Textarea value={instructions} onChange={(e) => setInstructions(e.target.value)} maxLength={1000} rows={2} placeholder="Ex. plus de légumes, raclette samedi soir…" />
+      </Field>
+      <div className="no-scrollbar -mx-5 -mt-3 flex gap-2 overflow-x-auto px-5 pb-0.5 sm:mx-0 sm:flex-wrap sm:overflow-visible sm:px-0" role="group" aria-label="Exemples de consignes">
+        {INSTRUCTION_EXAMPLES.map((ex) => {
+          const used = instructions.toLocaleLowerCase('fr-FR').includes(ex.toLocaleLowerCase('fr-FR'));
+          return (
+            <Chip key={ex} size="sm" icon={used ? '✓' : '＋'} onClick={() => addExample(ex)} selected={used} tone="saffron">
+              {ex}
+            </Chip>
+          );
+        })}
+      </div>
+
+      <div className="grid gap-5 sm:grid-cols-2">
+        <Field label="Budget de la semaine" error={budgetError} hint={advice ? `Conseillé${NBSP}: ${formatEuros(advice.recommendedCents, { compact: true })}` : undefined}>
+          <Input
+            inputMode="decimal"
+            value={budgetText}
+            onChange={(e) => {
+              setBudgetText(e.target.value);
+              setBudgetError(null);
+            }}
+            placeholder="Aucun"
+            rightSlot={<span className="text-sm font-semibold text-ink-soft">€</span>}
+          />
+        </Field>
+        <Field label="Nouvelles recettes" hint={aiConfigured && useAi ? 'Au plus, proposées par l’IA.' : 'Avec l’assistant IA uniquement.'}>
+          <NumberStepper aria-label="Nombre maximum de nouvelles recettes" value={newMax} onChange={setNewMax} min={0} max={7} suffix={(v) => (v > 1 ? 'nouveautés' : 'nouveauté')} disabled={!aiConfigured || !useAi} />
+        </Field>
+      </div>
+
+      <div className="flex flex-col gap-3 rounded-2xl bg-surface-2 p-4">
+        <Switch
+          checked={keepLocked}
+          onChange={setKeepLocked}
+          label="Conserver les repas verrouillés"
+          description={stats.lockedCount ? `${stats.lockedCount} ${plural(stats.lockedCount, 'repas verrouillé', 'repas verrouillés')} ${keepLocked ? 'resteront tels quels' : 'seront aussi remplacés'}.` : 'Aucun repas verrouillé pour l’instant (🔒 depuis la fiche d’un repas).'}
+        />
+        {aiConfigured ? (
+          <Switch checked={useAi} onChange={setUseAi} label="Utiliser l’assistant IA" description={useAi ? 'Gemini compose le menu ; sans réponse, Kourses prend le relais.' : 'Menu composé par Kourses à partir de vos recettes, sans IA.'} />
+        ) : (
+          <p className="flex items-start gap-2 text-[13px] text-ink-soft">
+            <span aria-hidden="true">🤖</span>
+            <span>L’assistant IA n’est pas configuré{NBSP}: Kourses compose le menu à partir de vos recettes (fréquences, notes, budget, placard).</span>
+          </p>
+        )}
+      </div>
+
+      <p className={cn('text-[13px]', replaced > 0 && scope === 'all' ? 'text-saffron-ink' : 'text-ink-soft')} aria-live="polite">
+        {targetCount === 0
+          ? 'Aucun repas à venir à remplir : ils sont déjà cuisinés, passés ou verrouillés.'
+          : `${targetCount} ${plural(targetCount, 'repas sera rempli', 'repas seront remplis')}${scope === 'all' && replaced > 0 ? `, dont ${replaced} déjà ${plural(replaced, 'prévu', 'prévus')} (remplacé${replaced > 1 ? 's' : ''})` : ''}.`}
+      </p>
+
+      <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+        <Button variant="ghost" onClick={onClose}>
+          Annuler
+        </Button>
+        <Button type="submit" leftIcon={<Wand2 />} disabled={targetCount === 0}>
+          Générer
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+const STEPS_AI = ['On relit vos recettes préférées…', 'On vérifie les allergies et les régimes…', 'On demande des idées à l’assistant…', 'On équilibre le budget…', 'On dresse la table…'];
+const STEPS_LOCAL = ['On relit vos recettes préférées…', 'On vérifie les allergies et les régimes…', 'On évite les répétitions…', 'On équilibre le budget…', 'On dresse la table…'];
+const INGREDIENTS = ['🥕', '🍅', '🧄', '🧀', '🥦', '🍗', '🌿', '🍋', '🥔', '🧅'];
+
+/** Animation « marmite » pendant la génération. */
+function CookingAnimation({ ai }: { ai: boolean }) {
+  const steps = ai ? STEPS_AI : STEPS_LOCAL;
+  const [i, setI] = useState(0);
+  useEffect(() => {
+    const t = window.setInterval(() => setI((n) => Math.min(n + 1, steps.length - 1)), 1100);
+    return () => window.clearInterval(t);
+  }, [steps.length]);
+  return (
+    <div className="flex flex-col items-center py-4 text-center" role="status" aria-live="polite">
+      <div className="relative mb-6 flex size-44 items-end justify-center" aria-hidden="true">
+        <div className="absolute inset-4 rounded-full bg-[radial-gradient(circle,var(--color-saffron-soft),transparent_70%)]" />
+        {INGREDIENTS.map((emoji, k) => (
+          <motion.span
+            key={emoji}
+            className="absolute bottom-14 text-2xl"
+            style={{ left: `${12 + ((k * 37) % 76)}%` }}
+            initial={{ y: 0, opacity: 0, scale: 0.6 }}
+            animate={{ y: [-10, -110], opacity: [0, 1, 0], scale: [0.6, 1, 0.8], rotate: [0, k % 2 ? 40 : -40] }}
+            transition={{ duration: 2.2, repeat: Infinity, delay: k * 0.22, ease: 'easeOut' }}
+          >
+            {emoji}
+          </motion.span>
+        ))}
+        <motion.span className="relative text-[88px] leading-none drop-shadow-[0_10px_14px_rgb(74_46_24/0.25)]" animate={{ rotate: [-4, 4, -4], y: [0, -3, 0] }} transition={{ duration: 0.9, repeat: Infinity, ease: 'easeInOut' }}>
+          🍲
+        </motion.span>
+      </div>
+      <div className="h-6 overflow-hidden">
+        <AnimatePresence mode="wait">
+          <motion.p key={i} className="text-[15px] font-semibold text-ink" initial={{ y: 14, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: -14, opacity: 0 }} transition={{ duration: 0.25 }}>
+            {steps[i]}
+          </motion.p>
+        </AnimatePresence>
+      </div>
+      <div className="mt-4 flex gap-1.5" aria-hidden="true">
+        {steps.map((_, k) => (
+          <span key={k} className={cn('h-1.5 rounded-full transition-all duration-300', k <= i ? 'w-6 bg-tomato' : 'w-1.5 bg-line-strong')} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** Résultat : méthode, repas remplis, coût estimé, notes de génération. */
+function GenerationResult({ week, advice, onClose, aiRequested }: { week: WeekDetail; advice: BudgetAdvice | undefined; onClose: () => void; aiRequested: boolean }) {
+  const stats = weekStats(week);
+  const notes = splitNotes(week.generationNotes);
+  return (
+    <div className="flex flex-col gap-5">
+      <div className="flex flex-wrap items-center gap-2">
+        {week.generatedBy === 'gemini' ? (
+          <Badge tone="aubergine" variant="solid" icon={<Sparkles />} size="md">
+            Composé par l’assistant IA
+          </Badge>
+        ) : (
+          <Badge tone="neutral" icon="🧮" size="md">
+            Menu proposé sans IA
+          </Badge>
+        )}
+        <Badge tone="basil" icon={<CalendarCheck2 />} size="md">
+          {stats.planned}/{stats.total} repas planifiés
+        </Badge>
+      </div>
+      {aiRequested && week.generatedBy !== 'gemini' && (
+        <p className="rounded-2xl bg-saffron-soft p-3 text-[13px] text-saffron-ink" role="status">
+          L’assistant IA n’a pas pu répondre{NBSP}: Kourses a composé le menu sans IA, à partir de vos recettes. Vous pourrez réessayer plus tard.
+        </p>
+      )}
+      <div className="flex justify-center rounded-3xl bg-surface-2 py-4">
+        <BudgetGauge label="Estimé" valueCents={week.estimatedCostCents ?? 0} budgetCents={week.budgetCents} markerCents={advice?.recommendedCents ?? null} size="sm" />
+      </div>
+      {notes.length > 0 && (
+        <div>
+          <h3 className="mb-2 text-sm font-bold text-ink">Comment ce menu a été composé</h3>
+          <ul className="flex flex-col gap-2">
+            {notes.map((n, k) => (
+              <li key={k} className="flex gap-2 text-[14px] leading-snug text-ink-soft">
+                <span className="mt-[7px] size-1.5 shrink-0 rounded-full bg-tomato" aria-hidden="true" />
+                <span>{n}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {stats.toPlan > 0 && (
+        <p className="rounded-2xl bg-saffron-soft p-3 text-[13px] text-saffron-ink">
+          {stats.toPlan} {plural(stats.toPlan, 'repas reste', 'repas restent')} à planifier{NBSP}: ajoutez des recettes compatibles ou choisissez un plat à la main.
+        </p>
+      )}
+      <Button onClick={onClose} size="lg" fullWidth>
+        Voir ma semaine
+      </Button>
+    </div>
+  );
+}

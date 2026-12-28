@@ -4,6 +4,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { AppShell } from '@/components/layout/AppShell';
 import { PageLoader } from '@/components/layout/PageLoader';
 import { useAuthStatus, useMe } from '@/api/queries/auth';
+import { usePersons } from '@/api/queries/household';
 import { UNAUTHORIZED_EVENT } from '@/api/client';
 import { qk } from '@/api/queryKeys';
 
@@ -30,12 +31,15 @@ const NotFoundPage = lazy(() => import('@/pages/NotFoundPage'));
 function RequireAuth({ children }: { children: ReactNode }) {
   const me = useMe();
   const status = useAuthStatus();
+  const persons = usePersons({ enabled: !!me.data });
   const location = useLocation();
   if (me.isLoading || (me.data === null && status.isLoading)) return <PageLoader />;
   if (!me.data) {
     if (status.data && !status.data.hasUsers) return <Navigate to="/bienvenue" replace />;
     return <Navigate to="/connexion" replace state={{ from: location.pathname }} />;
   }
+  // Foyer sans aucune personne : on reprend le parcours de bienvenue (étape des profils).
+  if (persons.data && persons.data.length === 0) return <Navigate to="/bienvenue" replace />;
   return <>{children}</>;
 }
 

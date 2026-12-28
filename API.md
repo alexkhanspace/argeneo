@@ -16,7 +16,8 @@ et propose le mode manuel).
 |---|---|---|
 | GET | `/api/health` **public** | → `{ ok: true, version }` |
 | GET | `/api/auth/status` **public** | → `AuthStatus` |
-| POST | `/api/auth/register` **public** | `RegisterRequest` → `MeResponse` (+ cookie) |
+| POST | `/api/auth/register` **public** | `RegisterRequest` → `MeResponse` (+ cookie) — voir « Inscription » |
+| GET | `/api/auth/invitation/:code` **public** | → `InvitationCheckResponse` (30 appels/min/IP) |
 | POST | `/api/auth/login` **public** | `LoginRequest` → `MeResponse` (+ cookie) |
 | POST | `/api/auth/logout` | → `204` |
 | GET | `/api/auth/me` | → `MeResponse` |
@@ -24,11 +25,43 @@ et propose le mode manuel).
 | GET | `/api/household` | → `HouseholdDto` |
 | PATCH | `/api/household` | `UpdateHouseholdRequest` → `HouseholdDto` |
 | POST | `/api/household/invite/regenerate` (owner) | → `{ inviteCode }` |
+| GET | `/api/invites` (admin) | → `HouseholdInviteDto[]` (toutes les invitations, plus récentes d'abord, 200 max) |
+| POST | `/api/invites` (admin) | `CreateHouseholdInviteRequest` → `HouseholdInviteDto` (`201`) |
+| DELETE | `/api/invites/:id` (admin) | → `HouseholdInviteDto` (révoquée ; `409` si déjà utilisée, idempotent si déjà révoquée) |
 | GET | `/api/household/budget-advice` | → `BudgetAdvice` |
 | GET | `/api/persons` | → `PersonDto[]` (actives et inactives, tri `sortOrder`) |
 | POST | `/api/persons` | `PersonInput` → `PersonDto` |
 | PATCH | `/api/persons/:id` | `Partial<PersonInput>` → `PersonDto` |
 | DELETE | `/api/persons/:id` | → `204` |
+
+### Inscription, administrateur et invitations (`auth`, `invites`)
+
+- **Administrateur de la plateforme** (`users.is_admin`, `UserDto.isAdmin`, renvoyé par `/auth/me`, `/auth/login`,
+  `/auth/register`) : le tout premier compte créé (base vide) ; sur une base existante, la migration 070 promeut le
+  propriétaire du foyer le plus ancien. Indépendant du rôle `owner`/`member` dans son foyer. Lui seul émet les
+  invitations à créer un foyer et importe le catalogue Leclerc (global). Backend : `app.requireAdmin`,
+  `req.auth.isAdmin` ; refus → `403 forbidden` « Action réservée à l'administrateur de Kourses. ».
+- **`POST /api/auth/register`** (10 appels/min/IP) — trois cas :
+  1. aucun compte : `householdName` obligatoire → nouveau foyer, compte `owner` **admin** ;
+  2. `inviteCode` (code du foyer, 8 caractères) → rejoint ce foyer en `member` (comportement inchangé ;
+     sans code → `403`, code faux → `403`) ;
+  3. `householdInviteCode` (invitation de l'admin, 10 caractères, casse et séparateurs ignorés) +
+     `householdName` obligatoire (`400` sinon) → **nouveau foyer séparé**, compte `owner` non admin. L'invitation
+     est verrouillée (`FOR UPDATE`) et marquée utilisée (`used_at`, `used_by`, `household_id`) dans la même
+     transaction : une seule inscription aboutit. Refus `403` avec un code stable : `invite_unknown`,
+     `invite_expired`, `invite_used`, `invite_revoked` (message français affichable).
+  `inviteCode` et `householdInviteCode` ensemble → `400`. Le mot de passe (≥ 8), l'e-mail (unique, `409`) et
+  `displayName` (1–60) sont validés dans tous les cas. `GET /api/auth/status` est inchangé.
+- **`GET /api/auth/invitation/:code`** (public) : `{ valid, inviterName, inviteeName, reason? }` — `inviterName` =
+  prénom de l'admin qui invite, `inviteeName` = prénom saisi pour le proche ; code inconnu → `valid: false`,
+  noms `null`, `reason: 'unknown'` ; sinon `reason` = `expired` | `used` | `revoked`. Rien d'autre n'est révélé.
+- **`POST /api/invites`** (admin) : `inviteeName` (≤ 60), `inviteeEmail` (adresse valide, ≤ 200), `note` (≤ 300) —
+  facultatifs, chaîne vide = `null` ; `expiresInDays` entier 1–90 (défaut 30) ; clé inconnue → `400`.
+  `HouseholdInviteDto` : `code` (10 caractères sans 0/O/1/I), `url` = `KOURSES_PUBLIC_URL` +
+  `/bienvenue?invitation=CODE`, `status` calculé (`used` si utilisée, sinon `revoked`, sinon `expired` si
+  `expiresAt` est passé, sinon `pending`), `householdName` = nom du foyer créé (si utilisée).
+- Journal : `invite_created` (foyer de l'admin, `userId` = admin) et `invite_used` (foyer de l'admin, `userId` `null`,
+  le nouveau compte appartenant à un autre foyer).
 
 ### Foyer (`household`)
 
@@ -94,7 +127,7 @@ et propose le mode manuel).
 
 | Méthode | Chemin | Corps → Réponse |
 |---|---|---|
-| POST | `/api/catalog/import` (owner) | multipart : `file` (export Leclerc `.xlsx` ou `.csv`, 80 Mo max), `source` **facultatif** = `auto`\|`drive`\|`magasin` (champ ou query ; absent = `auto`) → `CatalogImportDto` (`202`, traitement en tâche de fond ; `source` = `unified` pour un export unifié importé en `auto`). `400` en-tête non reconnu, ancien format sans colonne `site` envoyé sans source, `.xls` ou classeur illisible ; `409` import déjà en cours, `413` fichier trop gros |
+| POST | `/api/catalog/import` (**admin** : le catalogue Leclerc est partagé par tous les foyers ; `403` sinon) | multipart : `file` (export Leclerc `.xlsx` ou `.csv`, 80 Mo max), `source` **facultatif** = `auto`\|`drive`\|`magasin` (champ ou query ; absent = `auto`) → `CatalogImportDto` (`202`, traitement en tâche de fond ; `source` = `unified` pour un export unifié importé en `auto`). `400` en-tête non reconnu, ancien format sans colonne `site` envoyé sans source, `.xls` ou classeur illisible ; `409` import déjà en cours, `413` fichier trop gros |
 | GET | `/api/catalog/imports` | → `CatalogImportDto[]` (20 plus récents d'abord) |
 | GET | `/api/catalog/imports/:id` | → `CatalogImportDto` (suivre `status` : `running` → `done`\|`failed`, `error` en français) |
 | GET | `/api/catalog/stats` | → `CatalogStats` |
@@ -572,6 +605,28 @@ création) ; `Cache-Control: no-store`.
   `consolidate.ts` : `consolidateShopping`, `finalizeLine`, `linePrice` ; `export.ts` : `shoppingListToText`,
   `shoppingListToCsv` ; `substitutes.ts` : `heuristicSubstitutes`, `rankOtherRecipes`.
 
+### Front (`api/queries/shopping.ts`)
+
+- Lecture : `useCurrentList()` (`qk.shoppingCurrent()`, affichée aussitôt depuis le dernier instantané local au
+  lancement hors ligne), `useList(id)` (`qk.shoppingList(id)`), `useLists(query)` (`qk.shoppingLists()` + query),
+  `useRecurring()` (`qk.recurring()`), `useShoppingSync()` (état de la file : `pending`, `syncing`, `stalledSince`,
+  `itemIds`).
+- Articles **optimistes et hors ligne** : `useAddItem()` (`{ listId, body, product? }`, fusion avec une ligne
+  identique non cochée comme le serveur), `useUpdateItem()` (`{ id, patch, product? }` : coche instantanée, paquets,
+  libellé, note, produit), `useDeleteItem()` (`id`). Ils passent par une file persistée (`localStorage`,
+  `features/shopping/sync.ts`) : appliquée au cache tout de suite, envoyée dans l'ordre, rejouée au retour du réseau
+  (`onlineManager` de TanStack Query), au retour sur l'onglet, à intervalle croissant ou au lancement suivant. Les
+  lectures superposent les modifications encore en file ; un refus du serveur (`4xx`) abandonne la modification avec un
+  toast et relit la liste. Résultat : `{ status: 'synced', item? }` ou `{ status: 'queued' }` (hors ligne). La file est
+  liée au foyer connecté (abandonnée si un autre foyer se connecte sur l'appareil).
+- En ligne seulement (erreur `network` claire sinon) : `useGenerateList(defaultStart)` (`{ start?, ...GenerateListRequest }`,
+  envoie d'abord les coches en attente), `useCompleteList()` (`{ listId, ...CompleteListRequest }`, refusé tant que des
+  coches de la liste attendent le réseau), `useReportMissing()`, `useCreateRecurring()`, `useUpdateRecurring()`
+  (optimiste), `useDeleteRecurring()`. Export : `exportUrl(listId, 'txt' | 'csv')`, `fetchExportText(listId)`.
+- Invalidations : génération → courses, récurrents, semaines, historique ; fin des courses → courses, placard,
+  statistiques, dépenses, historique, semaines ; « il manque » → courses, placard, statistiques, historique ;
+  remplacement de produit mémorisé (`rememberProduct`) → recettes, correspondances d'ingrédients, semaines.
+
 ## Placard / DLC — module `pantry`
 
 | Méthode | Chemin | Corps → Réponse |
@@ -733,6 +788,8 @@ Clés reconnues (toutes facultatives ; un id suffit souvent, le reste est retrou
 | `memory_added` | `factId`, `text`, `personId`, `category`, `source` |
 | `expense_added` | `expenseId`, `amountCents`, `store`, `date`, `weekStart`, `listId`, `note` |
 | `catalog_imported` | `source`, `rowsImported`, `newProducts`, `priceChanges` |
+| `invite_created` | `inviteId`, `inviteeName`, `expiresAt` |
+| `invite_used` | `inviteId`, `inviteeName`, `displayName` (compte créé), `householdName` (foyer créé) |
 
 ### Statistiques (`GET /api/stats`)
 

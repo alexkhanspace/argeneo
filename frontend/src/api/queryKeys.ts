@@ -12,6 +12,7 @@ export const qk = {
   persons: () => ['persons'] as const,
   budgetAdvice: () => ['budget-advice'] as const,
   aiStatus: () => ['ai-status'] as const,
+  health: () => ['health'] as const,
 
   catalogStats: () => ['catalog', 'stats'] as const,
   catalogImports: () => ['catalog', 'imports'] as const,

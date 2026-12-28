@@ -1,0 +1,694 @@
+import type { FastifyBaseLogger } from 'fastify';
+import type { IsoDate, MealKind, MealSlot, RecipeDraft, RecipeSummary, Uuid, WeekDetail } from '@shared/api-types';
+import type { Db, Queryable } from '../../db/pool';
+import { addDays, daysBetween, isoWeekday, todayParis } from '../../lib/dates';
+import { conflict, HttpError, notFound } from '../../lib/errors';
+import { logEvent } from '../../lib/events';
+import { getGemini, type GeminiClient } from '../../services/gemini';
+import { buildHouseholdContext, contextToPrompt } from '../../services/gemini/context';
+import { parseRecipeDraft } from '../recipes/draft';
+import { generateRecipeImage } from '../recipes/images';
+import { exclusionsFor, isCompatible, normName } from '../recipes/ingredients';
+import { matchIngredientsWithGemini } from '../recipes/matching';
+import { RecipeInputSchema } from '../recipes/schemas';
+import { insertRecipe, listRecipes, prepareRecipe } from '../recipes/service';
+import { maxMinutesFor, type AttendancePerson } from './attendance';
+import {
+  keysMatch,
+  planWeekHeuristic,
+  suitsSlot,
+  type ExpiringItem,
+  type HeuristicAssignment,
+  type PlannerFixedMeal,
+  type PlannerRecipe,
+  type PlannerSlot,
+} from './heuristic';
+import { buildWeekPrompt, parseWeekResponse, WEEK_SYSTEM, weekResponseSchema, type GeminiWeekPlan, type PromptRecipe } from './prompts';
+import {
+  buildWeek,
+  buildWeekDetail,
+  ensureWeek,
+  loadExpiringItems,
+  loadIngredientKeys,
+  slotOrderKey,
+  SLOT_ORDER_SQL,
+  WEEK_COLUMNS,
+  type ExpiringPantryRow,
+  type MealRow,
+  type WeekBuild,
+  type WeekRow,
+} from './service';
+import type { GenerateWeekParsed } from './schemas';
+
+/**
+ * Génération du menu de la semaine — POST /weeks/:start/generate.
+ *
+ * 1. Repas à remplir : non verrouillés (sauf keepLocked: false), à venir, statut planned
+ *    — ou exactement `mealIds` (verrouillés compris).
+ * 2. Gemini (label « week.generate ») si configuré : prompt riche (prompts.ts), réponse JSON
+ *    stricte, puis validation repas par repas (recette du foyer non archivée, aucun allergène
+ *    ni régime enfreint chez les présents, pas de doublon, type de plat adapté, nouvelles
+ *    recettes limitées). Les repas refusés ou absents sont complétés par l'heuristique.
+ * 3. Sans Gemini ou en cas d'échec : heuristique déterministe (heuristic.ts).
+ */
+
+const NBSP = '\u00a0';
+/** Seuils « jour souvent sauté » : au moins 3 repas prévus et 30 % non cuisinés. */
+export const RUSHED_MIN_PLANNED = 3;
+export const RUSHED_RATE = 0.3;
+/** Réduction du temps disponible les jours souvent sautés. */
+export const RUSHED_TIME_FACTOR = 0.7;
+const MAX_PROMPT_RECIPES = 150;
+
+// =============================================================================
+// Tâches de fond (photos et rapprochements des nouvelles recettes)
+// =============================================================================
+
+const pending = new Set<Promise<void>>();
+
+function runInBackground(log: FastifyBaseLogger | undefined, label: string, task: () => Promise<unknown>): void {
+  const p: Promise<void> = task()
+    .then(() => undefined)
+    .catch((err: unknown) => {
+      log?.warn({ err: (err as Error)?.message ?? String(err), task: label }, 'semaine : tâche de fond en échec');
+    })
+    .finally(() => {
+      pending.delete(p);
+    });
+  pending.add(p);
+}
+
+/** Attend la fin des tâches de fond (tests, arrêt du serveur). */
+export async function flushWeekBackgroundTasks(): Promise<void> {
+  while (pending.size) await Promise.allSettled([...pending]);
+}
+
+// =============================================================================
+// Données de planification
+// =============================================================================
+
+export interface SkipStat {
+  isoWeekday: number;
+  slot: MealSlot;
+  planned: number;
+  skipped: number;
+}
+
+export interface HistoryMeal {
+  date: IsoDate;
+  slot: MealSlot;
+  recipeId: Uuid | null;
+  title: string;
+  status: string;
+  reason: string | null;
+}
+
+export interface PlanningData {
+  today: IsoDate;
+  build: WeekBuild;
+  /** Recettes non archivées du foyer (coûts à jour). */
+  recipes: RecipeSummary[];
+  plannerRecipes: PlannerRecipe[];
+  plannerById: Map<Uuid, PlannerRecipe>;
+  kcal: Map<Uuid, number>;
+  recentUse: Record<Uuid, IsoDate>;
+  history: HistoryMeal[];
+  skipStats: SkipStat[];
+  expiring: ExpiringPantryRow[];
+  budgetCents: number | null;
+}
+
+export function isRushed(stats: readonly SkipStat[], date: IsoDate, slot: MealSlot): boolean {
+  const s = stats.find((x) => x.isoWeekday === isoWeekday(date) && x.slot === slot);
+  return !!s && s.planned >= RUSHED_MIN_PLANNED && s.skipped / s.planned >= RUSHED_RATE;
+}
+
+export function toPlannerRecipe(r: RecipeSummary, keys: string[], kcal?: number | null): PlannerRecipe {
+  return {
+    id: r.id,
+    title: r.title,
+    course: r.course,
+    mealSlots: r.mealSlots,
+    tags: r.tags,
+    allergens: r.allergens,
+    dietFlags: r.dietFlags,
+    totalMinutes: r.totalMinutes,
+    costPerServingCents: r.costPerServingCents,
+    frequency: r.frequency,
+    isFavorite: r.isFavorite,
+    avgRating: r.avgRating,
+    lastCookedAt: r.lastCookedAt,
+    timesCooked: r.timesCooked,
+    ingredientKeys: keys,
+    kcalPerServing: kcal ?? null,
+  };
+}
+
+/** Charge tout ce qu'il faut au planificateur (recettes, historique, placard, taux de repas sautés). */
+export async function loadPlanningData(db: Queryable, householdId: Uuid, build: WeekBuild, today: IsoDate = todayParis()): Promise<PlanningData> {
+  const start = build.week.start_date;
+  const recipes = await listRecipes(db, householdId, {});
+  const ids = recipes.map((r) => r.id);
+  const [keys, kcalRows, near, skipRows, expiring] = await Promise.all([
+    loadIngredientKeys(db, ids),
+    ids.length
+      ? db.many<{ id: Uuid; kcal: number | null }>(
+          `SELECT id, (nutrition_per_serving->>'kcal')::numeric AS kcal FROM recipes
+            WHERE household_id = $1 AND id = ANY($2::uuid[]) AND nutrition_per_serving ? 'kcal'`,
+          [householdId, ids],
+        )
+      : Promise.resolve([]),
+    db.many<{ date: IsoDate; slot: MealSlot; recipe_id: Uuid | null; kind: MealKind; status: string; skipped_reason: string | null; title: string | null }>(
+      `SELECT m.date, m.slot, m.recipe_id, m.kind, m.status, m.skipped_reason, coalesce(m.title_override, r.title) AS title
+         FROM meals m LEFT JOIN recipes r ON r.id = m.recipe_id AND r.household_id = m.household_id
+        WHERE m.household_id = $1 AND m.week_id <> $2
+          AND m.date >= $3::date - 21 AND m.date < $3::date + 21
+          AND (m.recipe_id IS NOT NULL OR m.kind IN ('leftovers', 'out'))
+        ORDER BY m.date, ${SLOT_ORDER_SQL('m.slot')}`,
+      [householdId, build.week.id, start],
+    ),
+    db.many<{ wd: number; slot: MealSlot; planned: number; skipped: number }>(
+      `SELECT extract(isodow FROM date)::int AS wd, slot, count(*)::int AS planned,
+              count(*) FILTER (WHERE status = 'skipped')::int AS skipped
+         FROM meals
+        WHERE household_id = $1 AND kind = 'recipe' AND recipe_id IS NOT NULL
+          AND date < $2::date AND date >= $2::date - 84
+        GROUP BY 1, 2`,
+      [householdId, today],
+    ),
+    loadExpiringItems(db, householdId, today),
+  ]);
+  const kcal = new Map(kcalRows.filter((r) => r.kcal != null).map((r) => [r.id, Number(r.kcal)]));
+  const plannerRecipes = recipes.map((r) => toPlannerRecipe(r, keys.get(r.id) ?? [], kcal.get(r.id)));
+
+  // Dernière utilisation la plus proche de la semaine (avant ou après), repas non sautés.
+  const recentUse: Record<Uuid, IsoDate> = {};
+  const distance = (d: IsoDate) => (d < start ? daysBetween(d, start) : daysBetween(addDays(start, 6), d));
+  for (const n of near) {
+    if (!n.recipe_id || n.kind !== 'recipe' || n.status === 'skipped') continue;
+    const cur = recentUse[n.recipe_id];
+    if (!cur || distance(n.date) < distance(cur)) recentUse[n.recipe_id] = n.date;
+  }
+  const history: HistoryMeal[] = near
+    .filter((n) => n.date < start)
+    .map((n) => ({
+      date: n.date,
+      slot: n.slot,
+      recipeId: n.recipe_id,
+      title: n.title ?? (n.kind === 'leftovers' ? 'Restes' : n.kind === 'out' ? 'Repas à l’extérieur' : 'Repas'),
+      status: n.status,
+      reason: n.skipped_reason,
+    }));
+  return {
+    today,
+    build,
+    recipes,
+    plannerRecipes,
+    plannerById: new Map(plannerRecipes.map((r) => [r.id, r])),
+    kcal,
+    recentUse,
+    history,
+    skipStats: skipRows.map((s) => ({ isoWeekday: s.wd, slot: s.slot, planned: s.planned, skipped: s.skipped })),
+    expiring,
+    budgetCents: build.week.budget_cents ?? build.household.weekly_budget_cents ?? null,
+  };
+}
+
+/** Créneau du planificateur pour un repas : présents, exclusions, portions, temps disponible. */
+export function plannerSlotFor(data: PlanningData, row: MealRow): PlannerSlot {
+  const dto = data.build.mealsById.get(row.id);
+  const presentIds = new Set(dto?.presentPersonIds ?? []);
+  const present = data.build.attendance.persons.filter((p) => presentIds.has(p.id));
+  const settings = data.build.household.settings ?? {};
+  const rushed = isRushed(data.skipStats, row.date, row.slot);
+  const base = maxMinutesFor(row.date, settings);
+  const maxMinutes = base == null ? null : rushed ? Math.max(15, Math.round(base * RUSHED_TIME_FACTOR)) : base;
+  const ownServings = dto ? (dto.servingsOverride ?? dto.computedServings ?? dto.servings) : 0;
+  return {
+    mealId: row.id,
+    date: row.date,
+    slot: row.slot,
+    exclusions: exclusionsFor(present),
+    presentCount: present.length + row.guests,
+    servings: ownServings,
+    maxMinutes,
+    rushed,
+    preferences: present.map((p) => ({ dislikes: p.dislikes, likes: p.likes ?? [] })),
+  };
+}
+
+export function presentOf(data: PlanningData, mealId: Uuid): AttendancePerson[] {
+  const ids = new Set(data.build.mealsById.get(mealId)?.presentPersonIds ?? []);
+  return data.build.attendance.persons.filter((p) => ids.has(p.id));
+}
+
+// =============================================================================
+// Validation des propositions Gemini
+// =============================================================================
+
+export interface PlannedAssignment {
+  mealId: Uuid;
+  kind: MealKind;
+  recipeId: Uuid | null;
+  /** Index dans `newDrafts` quand la recette est à créer. */
+  newDraftIndex: number | null;
+  leftoversOfMealId: Uuid | null;
+  note: string | null;
+}
+
+export interface GeminiReview {
+  accepted: PlannedAssignment[];
+  rejectedMealIds: Uuid[];
+  reasons: string[];
+  newDrafts: RecipeDraft[];
+}
+
+type RejectReason = 'unknown' | 'allergy' | 'duplicate' | 'slot' | 'too_many_new' | 'incomplete' | 'leftovers' | 'missing' | 'unplanned';
+
+const REASON_FR: Record<RejectReason, string> = {
+  unknown: 'recette inconnue',
+  allergy: 'allergène ou régime d’un présent',
+  duplicate: 'recette en double',
+  slot: 'plat inadapté au repas',
+  too_many_new: 'trop de nouvelles recettes',
+  incomplete: 'fiche de recette incomplète',
+  leftovers: 'restes sans plat la veille',
+  missing: 'repas oublié',
+  unplanned: 'repas laissé libre sans consigne',
+};
+
+/**
+ * Vérifie les repas proposés par Gemini (ordre chronologique) contre les règles dures.
+ * Pure : aucune écriture. Les repas refusés sont listés dans `rejectedMealIds`.
+ */
+export function reviewGeminiPlan(
+  plan: GeminiWeekPlan,
+  ctx: {
+    slots: PlannerSlot[];
+    fixed: PlannerFixedMeal[];
+    recipesById: Map<Uuid, PlannerRecipe>;
+    codes: Map<string, Uuid>;
+    newRecipesMax: number;
+    /** Des consignes existent : « repas à l'extérieur » ou « libre » acceptés. */
+    allowOutOrFree?: boolean;
+  },
+): GeminiReview {
+  const byKey = new Map<string, GeminiWeekPlan['meals'][number]>();
+  for (const m of plan.meals) {
+    const k = `${m.date}|${m.slot}`;
+    if (!byKey.has(k)) byKey.set(k, m);
+  }
+  const titleIndex = new Map<string, Uuid>();
+  for (const r of ctx.recipesById.values()) titleIndex.set(normName(r.title), r.id);
+
+  const used = new Set<Uuid>(ctx.fixed.filter((f) => f.kind === 'recipe' && f.recipeId).map((f) => f.recipeId as Uuid));
+  const usedNewTitles = new Set<string>();
+  const placed: { mealId: Uuid; date: IsoDate; slot: MealSlot; kind: MealKind; recipe: { allergens: string[]; dietFlags: string[]; course: string } | null }[] =
+    ctx.fixed.map((f) => {
+      const r = f.recipeId ? ctx.recipesById.get(f.recipeId) : undefined;
+      return { mealId: f.mealId, date: f.date, slot: f.slot, kind: f.kind, recipe: r ? { allergens: r.allergens, dietFlags: r.dietFlags, course: r.course } : null };
+    });
+  const review: GeminiReview = { accepted: [], rejectedMealIds: [], reasons: [], newDrafts: [] };
+  const reject = (mealId: Uuid, reason: RejectReason) => {
+    review.rejectedMealIds.push(mealId);
+    review.reasons.push(REASON_FR[reason]);
+  };
+  const resolve = (code: string | null): Uuid | null => {
+    if (!code) return null;
+    const c = code.trim();
+    return ctx.codes.get(c.toUpperCase()) ?? (ctx.recipesById.has(c) ? c : (titleIndex.get(normName(c)) ?? null));
+  };
+
+  const ordered = [...ctx.slots].sort((a, b) => slotOrderKey(a.date, a.slot).localeCompare(slotOrderKey(b.date, b.slot)));
+  for (const s of ordered) {
+    const g = byKey.get(`${s.date}|${s.slot}`);
+    const ex = { allergens: s.exclusions.allergens, flags: s.exclusions.flags };
+    if (s.presentCount <= 0) {
+      // Personne à la maison : repas libre, quelle que soit la proposition.
+      review.accepted.push({ mealId: s.mealId, kind: 'free', recipeId: null, newDraftIndex: null, leftoversOfMealId: null, note: 'Personne à la maison.' });
+      placed.push({ mealId: s.mealId, date: s.date, slot: s.slot, kind: 'free', recipe: null });
+      continue;
+    }
+    if (!g) {
+      reject(s.mealId, 'missing');
+      continue;
+    }
+    if (g.kind === 'free' || g.kind === 'out') {
+      const allowed = g.kind === 'out' ? !!ctx.allowOutOrFree : s.presentCount <= 0 || s.slot === 'breakfast' || !!ctx.allowOutOrFree;
+      if (!allowed) {
+        reject(s.mealId, 'unplanned');
+        continue;
+      }
+      review.accepted.push({ mealId: s.mealId, kind: g.kind, recipeId: null, newDraftIndex: null, leftoversOfMealId: null, note: g.note });
+      placed.push({ mealId: s.mealId, date: s.date, slot: s.slot, kind: g.kind, recipe: null });
+      continue;
+    }
+    if (g.kind === 'leftovers') {
+      const prev = addDays(s.date, -1);
+      const sameDayLunch = s.slot === 'dinner' ? placed.find((p) => p.date === s.date && p.slot === 'lunch') : undefined;
+      const src = s.slot === 'lunch' ? placed.find((p) => p.date === prev && p.slot === 'dinner') : sameDayLunch;
+      if (!src || src.kind !== 'recipe' || !src.recipe || !isCompatible(src.recipe, ex) || s.presentCount <= 0) {
+        reject(s.mealId, 'leftovers');
+        continue;
+      }
+      review.accepted.push({ mealId: s.mealId, kind: 'leftovers', recipeId: null, newDraftIndex: null, leftoversOfMealId: src.mealId, note: g.note });
+      placed.push({ mealId: s.mealId, date: s.date, slot: s.slot, kind: 'leftovers', recipe: null });
+      continue;
+    }
+    // kind = recipe
+    let recipeId = resolve(g.recipeId);
+    let draft: RecipeDraft | null = null;
+    if (!recipeId && g.newRecipe) {
+      try {
+        draft = parseRecipeDraft(g.newRecipe, { origin: 'gemini', requireComplete: true });
+      } catch {
+        reject(s.mealId, 'incomplete');
+        continue;
+      }
+      const existing = titleIndex.get(normName(draft.title));
+      if (existing) {
+        recipeId = existing;
+        draft = null;
+      }
+    }
+    if (recipeId) {
+      const r = ctx.recipesById.get(recipeId);
+      if (!r) {
+        reject(s.mealId, 'unknown');
+        continue;
+      }
+      if (!isCompatible(r, ex)) {
+        reject(s.mealId, 'allergy');
+        continue;
+      }
+      if (!suitsSlot(r, s.slot)) {
+        reject(s.mealId, 'slot');
+        continue;
+      }
+      if (used.has(r.id)) {
+        reject(s.mealId, 'duplicate');
+        continue;
+      }
+      used.add(r.id);
+      review.accepted.push({ mealId: s.mealId, kind: 'recipe', recipeId: r.id, newDraftIndex: null, leftoversOfMealId: null, note: g.note });
+      placed.push({ mealId: s.mealId, date: s.date, slot: s.slot, kind: 'recipe', recipe: { allergens: r.allergens, dietFlags: r.dietFlags, course: r.course } });
+      continue;
+    }
+    if (draft) {
+      const markers = { allergens: draft.allergens ?? [], dietFlags: draft.dietFlags ?? [] };
+      const titleKey = normName(draft.title);
+      if (review.newDrafts.length >= ctx.newRecipesMax) {
+        reject(s.mealId, 'too_many_new');
+        continue;
+      }
+      if (!isCompatible(markers, ex)) {
+        reject(s.mealId, 'allergy');
+        continue;
+      }
+      if (!suitsSlot({ course: draft.course ?? 'main', mealSlots: draft.mealSlots ?? [] }, s.slot)) {
+        reject(s.mealId, 'slot');
+        continue;
+      }
+      if (usedNewTitles.has(titleKey)) {
+        reject(s.mealId, 'duplicate');
+        continue;
+      }
+      usedNewTitles.add(titleKey);
+      review.newDrafts.push(draft);
+      review.accepted.push({ mealId: s.mealId, kind: 'recipe', recipeId: null, newDraftIndex: review.newDrafts.length - 1, leftoversOfMealId: null, note: g.note });
+      placed.push({ mealId: s.mealId, date: s.date, slot: s.slot, kind: 'recipe', recipe: { allergens: markers.allergens, dietFlags: markers.dietFlags, course: draft.course ?? 'main' } });
+      continue;
+    }
+    reject(s.mealId, g.recipeId ? 'unknown' : 'incomplete');
+  }
+  return review;
+}
+
+// =============================================================================
+// Génération
+// =============================================================================
+
+function countBy(items: string[]): string {
+  const counts = new Map<string, number>();
+  for (const i of items) counts.set(i, (counts.get(i) ?? 0) + 1);
+  return [...counts.entries()].map(([k, n]) => (n > 1 ? `${k} ×${n}` : k)).join(', ');
+}
+
+function geminiFailureMessage(err: unknown): string {
+  if (err instanceof HttpError) return err.message.replace(/\s*\.$/, '');
+  return 'réponse inexploitable';
+}
+
+export interface GenerateOptions {
+  gemini?: GeminiClient;
+  log?: FastifyBaseLogger;
+  mediaDir?: string;
+  today?: IsoDate;
+}
+
+export async function generateWeek(db: Db, householdId: Uuid, userId: Uuid | null, date: IsoDate, body: GenerateWeekParsed, opts: GenerateOptions = {}): Promise<WeekDetail> {
+  const today = opts.today ?? todayParis();
+  const gemini = opts.gemini ?? getGemini();
+  const ensured = await ensureWeek(db, householdId, date, { today });
+  const household = ensured.household;
+  let week = ensured.week;
+  if (body.budgetCents !== undefined) {
+    week = await db.one<WeekRow>(
+      `UPDATE weeks SET budget_cents = $3, updated_at = now() WHERE id = $1 AND household_id = $2 RETURNING ${WEEK_COLUMNS}`,
+      [week.id, householdId, body.budgetCents],
+    );
+  }
+  const build = await buildWeek(db, householdId, week, household);
+  const keepLocked = body.keepLocked ?? true;
+
+  let targets: MealRow[];
+  if (body.mealIds?.length) {
+    const wanted = new Set(body.mealIds);
+    const rowsById = new Map(build.rows.map((r) => [r.id, r]));
+    if (body.mealIds.some((id) => !rowsById.has(id))) throw notFound('Repas introuvable dans cette semaine.');
+    targets = build.rows.filter((r) => wanted.has(r.id) && r.status === 'planned');
+  } else {
+    targets = build.rows.filter((r) => r.status === 'planned' && (!keepLocked || !r.locked) && r.date >= today && household.meal_slots.includes(r.slot));
+  }
+  if (!targets.length) {
+    throw conflict('Aucun repas à planifier : les repas de cette semaine sont verrouillés, passés ou déjà cuisinés.');
+  }
+
+  const data = await loadPlanningData(db, householdId, build, today);
+  const targetIds = new Set(targets.map((t) => t.id));
+  const slots = targets.map((t) => plannerSlotFor(data, t));
+  const fixed: PlannerFixedMeal[] = build.rows
+    .filter((r) => !targetIds.has(r.id) && r.status !== 'skipped')
+    .map((r) => ({ mealId: r.id, date: r.date, slot: r.slot, kind: r.kind, recipeId: r.recipe_id }));
+  const committed = build.meals.filter((m) => !targetIds.has(m.id) && m.estimatedCostCents != null).reduce((s, m) => s + (m.estimatedCostCents as number), 0);
+  const budgetRemaining = data.budgetCents != null ? data.budgetCents - committed : null;
+  const settings = household.settings ?? {};
+  const newRecipesMax = Math.max(0, Math.min(7, body.newRecipesMax ?? settings.newRecipesPerWeek ?? 1));
+  const plannedLeftovers = settings.plannedLeftovers === true;
+
+  let generatedBy: 'gemini' | 'heuristic' = 'heuristic';
+  let geminiNotes = '';
+  let review: GeminiReview | null = null;
+  let fallbackNote: string;
+  if (body.useAi === false) fallbackNote = 'Menu proposé automatiquement.';
+  else if (!gemini.configured) fallbackNote = 'Menu proposé automatiquement (assistant IA non configuré).';
+  else fallbackNote = '';
+
+  if (body.useAi !== false && gemini.configured) {
+    try {
+      const promptRecipes = buildPromptRecipes(data);
+      const codes = new Map(promptRecipes.map((p) => [p.code, p.recipe.id]));
+      const ctxText = contextToPrompt(await buildHouseholdContext(db, householdId));
+      const prompt = buildWeekPrompt({
+        householdText: ctxText,
+        weekStart: week.start_date,
+        budgetCents: data.budgetCents,
+        committedCents: committed,
+        weekdayMaxMinutes: maxMinutesFor(week.start_date, settings),
+        weekendMaxMinutes: maxMinutesFor(addDays(week.start_date, 5), settings),
+        instructions: body.instructions || null,
+        permanentInstructions: settings.plannerInstructions ?? null,
+        newRecipesMax,
+        plannedLeftovers,
+        recipes: promptRecipes,
+        fixed: build.meals
+          .filter((m) => !targetIds.has(m.id) && m.status !== 'skipped' && (m.recipe || m.kind !== 'recipe'))
+          .map((m) => ({ date: m.date, slot: m.slot, title: m.title ?? m.recipe?.title ?? 'Repas' })),
+        toFill: slots.map((s) => {
+          const present = presentOf(data, s.mealId);
+          const row = targets.find((t) => t.id === s.mealId) as MealRow;
+          return {
+            date: s.date,
+            slot: s.slot,
+            present: present.map((p) => ({ firstName: p.name.split(/\s+/)[0], allergens: p.allergens, diets: p.diets, dislikes: p.dislikes })),
+            guests: row.guests,
+            servings: s.servings,
+            maxMinutes: s.maxMinutes,
+            rushed: !!s.rushed,
+          };
+        }),
+        expiring: data.expiring.map((e) => ({ label: e.label, expiryDate: e.expiryDate })),
+        history: data.history.map((h) => ({ date: h.date, slot: h.slot, title: h.title, status: h.status, reason: h.reason })),
+        skipStats: data.skipStats,
+      });
+      const plan = await gemini.generateJson<GeminiWeekPlan>({
+        label: 'week.generate',
+        system: WEEK_SYSTEM,
+        parts: prompt,
+        schema: weekResponseSchema(newRecipesMax > 0),
+        validate: parseWeekResponse,
+        temperature: 0.8,
+        timeoutMs: 120_000,
+      });
+      review = reviewGeminiPlan(plan, {
+        slots,
+        fixed,
+        recipesById: data.plannerById,
+        codes,
+        newRecipesMax,
+        allowOutOrFree: !!(body.instructions || settings.plannerInstructions),
+      });
+      geminiNotes = plan.notes;
+      generatedBy = 'gemini';
+    } catch (err) {
+      opts.log?.warn({ err: (err as Error)?.message }, 'semaine : génération Gemini en échec, repli heuristique');
+      fallbackNote = `L’assistant IA n’a pas pu proposer de menu (${geminiFailureMessage(err)})${NBSP}: menu proposé automatiquement.`;
+      review = null;
+      generatedBy = 'heuristic';
+    }
+  }
+
+  // Heuristique : repas non couverts par Gemini (ou tous).
+  const accepted = review?.accepted ?? [];
+  const acceptedIds = new Set(accepted.map((a) => a.mealId));
+  const remaining = slots.filter((s) => !acceptedIds.has(s.mealId));
+  const acceptedAsFixed: PlannerFixedMeal[] = accepted.map((a) => {
+    const s = slots.find((x) => x.mealId === a.mealId) as PlannerSlot;
+    return { mealId: a.mealId, date: s.date, slot: s.slot, kind: a.kind, recipeId: a.recipeId };
+  });
+  const acceptedCost = accepted.reduce((sum, a) => {
+    const r = a.recipeId ? data.plannerById.get(a.recipeId) : undefined;
+    const s = slots.find((x) => x.mealId === a.mealId) as PlannerSlot;
+    return sum + (r?.costPerServingCents != null ? r.costPerServingCents * Math.max(1, s.servings) : 0);
+  }, 0);
+  const acceptedRecipeKeys = accepted.flatMap((a) => (a.recipeId ? (data.plannerById.get(a.recipeId)?.ingredientKeys ?? []) : []));
+  const expiringLeft: ExpiringItem[] = data.expiring.filter((e) => !acceptedRecipeKeys.some((k) => keysMatch(k, e.key)));
+  let heuristicAssignments: HeuristicAssignment[] = [];
+  let heuristicNotes = '';
+  if (remaining.length) {
+    const h = planWeekHeuristic({
+      today,
+      recipes: data.plannerRecipes,
+      slots: remaining,
+      fixed: [...fixed, ...acceptedAsFixed],
+      recentUse: data.recentUse,
+      budgetRemainingCents: budgetRemaining == null ? null : budgetRemaining - acceptedCost,
+      expiring: expiringLeft,
+      plannedLeftovers,
+    });
+    heuristicAssignments = h.assignments;
+    heuristicNotes = h.notes;
+  }
+
+  // Notes de génération.
+  let notes: string;
+  if (generatedBy === 'gemini' && review) {
+    const parts = [geminiNotes.trim()];
+    if (review.rejectedMealIds.length) {
+      const n = review.rejectedMealIds.length;
+      parts.push(
+        `${n} proposition${n > 1 ? 's' : ''} de l’assistant ${n > 1 ? 'ont été remplacées' : 'a été remplacée'} automatiquement (${countBy(review.reasons)}).`,
+      );
+    }
+    if (review.newDrafts.length) {
+      parts.push(`Nouvelle${review.newDrafts.length > 1 ? 's' : ''} recette${review.newDrafts.length > 1 ? 's' : ''}${NBSP}: ${review.newDrafts.map((d) => `«${NBSP}${d.title}${NBSP}»`).join(', ')}.`);
+    }
+    notes = parts.filter(Boolean).join(' ');
+  } else {
+    notes = [fallbackNote, heuristicNotes].filter(Boolean).join(' ');
+  }
+
+  // Écriture : nouvelles recettes puis repas, en une transaction.
+  const newDrafts = review?.newDrafts ?? [];
+  const createdRecipes: { id: Uuid; title: string; ingredientCount: number }[] = [];
+  await db.tx(async (tx) => {
+    const draftIds: Uuid[] = [];
+    for (const d of newDrafts) {
+      const prepared = prepareRecipe(RecipeInputSchema.parse({ ...d, origin: 'gemini' }));
+      const id = await insertRecipe(tx, householdId, userId, prepared);
+      draftIds.push(id);
+      createdRecipes.push({ id, title: prepared.title, ingredientCount: prepared.ingredients.length });
+    }
+    const all: { mealId: Uuid; kind: MealKind; recipeId: Uuid | null; leftovers: Uuid | null; note: string | null }[] = [
+      ...accepted.map((a) => ({
+        mealId: a.mealId,
+        kind: a.kind,
+        recipeId: a.newDraftIndex != null ? draftIds[a.newDraftIndex] : a.recipeId,
+        leftovers: a.leftoversOfMealId,
+        note: a.note,
+      })),
+      ...heuristicAssignments.map((a) => ({ mealId: a.mealId, kind: a.kind, recipeId: a.recipeId, leftovers: a.leftoversOfMealId, note: a.note })),
+    ];
+    if (all.length) {
+      await tx.exec(
+        `UPDATE meals m SET kind = v.kind, recipe_id = v.recipe_id, leftovers_of_meal_id = v.leftovers, note = v.note,
+                title_override = NULL, status = 'planned', skipped_reason = NULL, skipped_action = NULL, cooked_at = NULL,
+                updated_at = now()
+           FROM unnest($2::uuid[], $3::text[], $4::uuid[], $5::uuid[], $6::text[]) AS v(id, kind, recipe_id, leftovers, note)
+          WHERE m.id = v.id AND m.household_id = $1`,
+        [householdId, all.map((a) => a.mealId), all.map((a) => a.kind), all.map((a) => a.recipeId), all.map((a) => a.leftovers), all.map((a) => a.note)],
+      );
+    }
+    await tx.exec(`UPDATE weeks SET generated_by = $3, generation_notes = $4, updated_at = now() WHERE id = $1 AND household_id = $2`, [
+      week.id,
+      householdId,
+      generatedBy,
+      notes || null,
+    ]);
+  });
+
+  for (const r of createdRecipes) {
+    await logEvent(db, { householdId, userId, type: 'recipe_created', payload: { recipeId: r.id, title: r.title, origin: 'gemini', ingredientCount: r.ingredientCount, via: 'week.generate' } });
+  }
+  await logEvent(db, {
+    householdId,
+    userId,
+    type: 'menu_generated',
+    payload: {
+      weekStart: week.start_date,
+      generatedBy,
+      mealCount: targets.length,
+      mealIds: body.mealIds ?? null,
+      corrected: review?.rejectedMealIds.length ?? 0,
+      newRecipes: createdRecipes.map((r) => r.title),
+      instructions: body.instructions || null,
+    },
+  });
+
+  if (createdRecipes.length && gemini.configured) {
+    const ids = createdRecipes.map((r) => r.id);
+    runInBackground(opts.log, 'week.new-recipes', async () => {
+      const keys = await db.many<{ ingredient_key: string }>('SELECT DISTINCT ingredient_key FROM recipe_ingredients WHERE recipe_id = ANY($1::uuid[])', [ids]);
+      if (keys.length) await matchIngredientsWithGemini(db, householdId, keys.map((k) => k.ingredient_key), { gemini });
+      if (settings.autoRecipeImages && opts.mediaDir) {
+        for (const id of ids) await generateRecipeImage(db, opts.mediaDir, householdId, id, { gemini }).catch(() => undefined);
+      }
+    });
+  }
+
+  const fresh = await db.one<WeekRow>(`SELECT ${WEEK_COLUMNS} FROM weeks WHERE id = $1 AND household_id = $2`, [week.id, householdId]);
+  return buildWeekDetail(db, householdId, fresh, household, today);
+}
+
+/** Recettes présentées à Gemini (codes R1…), les plus pertinentes d'abord. */
+export function buildPromptRecipes(data: PlanningData): PromptRecipe[] {
+  const freq = { often: 0, sometimes: 1, rarely: 3 } as Record<string, number>;
+  const sorted = [...data.recipes].sort(
+    (a, b) =>
+      Number(b.isFavorite) - Number(a.isFavorite) ||
+      (freq[a.frequency ?? ''] ?? 2) - (freq[b.frequency ?? ''] ?? 2) ||
+      b.timesCooked - a.timesCooked ||
+      a.title.localeCompare(b.title, 'fr'),
+  );
+  return sorted.slice(0, MAX_PROMPT_RECIPES).map((r, i) => ({ code: `R${i + 1}`, recipe: r, kcalPerServing: data.kcal.get(r.id) ?? null }));
+}
