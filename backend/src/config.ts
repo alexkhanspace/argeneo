@@ -14,6 +14,13 @@ export interface AppConfig {
   geminiApiKey: string | null;
   geminiModel: string;
   geminiImageModel: string;
+  /** Modèle de repli si GEMINI_MODEL est introuvable (404). */
+  geminiFallbackModel: string | null;
+  /**
+   * Vertex AI (compte de service Google) : utilisé quand GEMINI_API_KEY est vide et que
+   * GEMINI_VERTEX_SA_PATH pointe vers un fichier JSON de compte de service.
+   */
+  geminiVertex: { saPath: string; project: string | null; location: string } | null;
   /** User-Agent envoyé à Open Food Facts (générique, sans donnée personnelle). */
   offUserAgent: string;
   logLevel: string;
@@ -44,6 +51,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     geminiApiKey: env.GEMINI_API_KEY ? env.GEMINI_API_KEY : null,
     geminiModel: env.GEMINI_MODEL || 'gemini-3.5-flash',
     geminiImageModel: env.GEMINI_IMAGE_MODEL || 'gemini-2.5-flash-image',
+    geminiFallbackModel: env.GEMINI_FALLBACK_MODEL === 'none' ? null : env.GEMINI_FALLBACK_MODEL || 'gemini-2.5-flash',
+    geminiVertex: env.GEMINI_VERTEX_SA_PATH
+      ? {
+          saPath: path.resolve(env.GEMINI_VERTEX_SA_PATH),
+          project: env.GEMINI_VERTEX_PROJECT || null,
+          location: env.GEMINI_VERTEX_LOCATION || 'global',
+        }
+      : null,
     offUserAgent: env.KOURSES_OFF_USER_AGENT || 'Kourses/1.0 (application familiale privee)',
     logLevel: env.LOG_LEVEL ?? (nodeEnv === 'test' ? 'silent' : 'info'),
     version: env.KOURSES_VERSION ?? '1.0.0',

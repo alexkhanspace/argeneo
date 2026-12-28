@@ -1,0 +1,17 @@
+# =============================================================================
+# Kourses — planification de la sauvegarde quotidienne.
+# 04:15 (+ jusqu'à 10 min aléatoires) : décalé de la sauvegarde d'Argeneo (03:30).
+# Vérifier :  systemctl list-timers kourses-backup.timer
+# =============================================================================
+[Unit]
+Description=Sauvegarde quotidienne de Kourses
+
+[Timer]
+OnCalendar=*-*-* 04:15:00
+RandomizedDelaySec=600
+# VPS éteint à l'heure prévue : la sauvegarde est faite au démarrage suivant.
+Persistent=true
+Unit=kourses-backup.service
+
+[Install]
+WantedBy=timers.target

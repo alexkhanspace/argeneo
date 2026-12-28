@@ -1,9 +1,21 @@
 import type { FastifyInstance } from 'fastify';
+import type { AiStatus } from '@shared/api-types';
+import { getAiStatus, runAiCheck } from './service';
 
 /**
  * Module « ai » — routes authentifiées montées sous /api (voir API.md).
- * STUB : à implémenter par l'agent propriétaire du module.
+ *   GET  /ai/status          → AiStatus
+ *   POST /ai/check  (owner)  → AiStatus après un appel de test à Gemini
  */
-export async function aiRoutes(_app: FastifyInstance) {
-  // TODO(ai)
+export async function aiRoutes(app: FastifyInstance) {
+  app.get('/ai/status', async (): Promise<AiStatus> => getAiStatus());
+
+  app.post(
+    '/ai/check',
+    {
+      preHandler: app.requireOwner,
+      config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+    },
+    async (): Promise<AiStatus> => runAiCheck(),
+  );
 }

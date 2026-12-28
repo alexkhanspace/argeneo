@@ -1,2 +1,423 @@
-/* STUB — l'agent design-system définit ici le thème complet (Tailwind v4 @theme). */
+/*
+ * Kourses — thème global (Tailwind v4).
+ *
+ * Couleurs SÉMANTIQUES (s'adaptent au thème clair/sombre) :
+ *   bg-canvas (fond de page) · bg-surface (cartes) · bg-surface-2 (zones en retrait, champs)
+ *   bg-surface-3 (survol/pression) · text-ink (texte) · text-ink-soft (texte secondaire)
+ *   text-ink-faint (texte tertiaire, décoratif) · border-line · border-line-strong
+ * Accents : tomato (primaire) · basil (succès, frais) · saffron (alerte douce) ·
+ *   blueberry (info) · aubergine (secondaire) · danger (suppression, erreur). Pour chacun :
+ *   bg-<a> (aplat décoratif) · bg-<a>-strong (aplat avec texte blanc AA, sauf saffron : texte ink)
+ *   bg-<a>-soft (fond teinté) · text-<a>-ink (texte/icône teinté AA sur surface et sur soft)
+ * Polices : font-display (Fraunces, titres et chiffres clés) · font-sans (Plus Jakarta Sans, interface).
+ * Ombres : shadow-soft · shadow-card · shadow-lift · shadow-pop · shadow-glow.
+ * Thème : attribut data-theme="light|dark" sur <html> (voir lib/theme.ts) ; variante `dark:`.
+ * Bas d'écran : utilitaire `bottom-app` / variable --app-bottom-offset (barre d'onglets mobile).
+ */
 @import 'tailwindcss';
+@import '@fontsource-variable/fraunces/full.css';
+@import '@fontsource-variable/plus-jakarta-sans';
+
+@custom-variant dark (&:where([data-theme='dark'], [data-theme='dark'] *));
+
+@theme {
+  --font-sans: 'Plus Jakarta Sans Variable', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --font-display: 'Fraunces Variable', ui-serif, Georgia, 'Times New Roman', serif;
+
+  /* Surfaces et texte (clair) — surchargés en sombre plus bas. */
+  --color-canvas: #fff8f1;
+  --color-surface: #ffffff;
+  --color-surface-2: #fdf3e9;
+  --color-surface-3: #f8e8d9;
+  --color-ink: #2b2118;
+  --color-ink-soft: #6e6259;
+  --color-ink-faint: #9a8b7f;
+  --color-line: #f0e3d5;
+  --color-line-strong: #e3d1bf;
+  --color-ring: #d4422b;
+  --color-overlay: rgb(43 33 24 / 0.42);
+  --color-on-strong: #ffffff;
+
+  /* Tomate — primaire. */
+  --color-tomato: #e8553d;
+  --color-tomato-strong: #d4422b;
+  --color-tomato-soft: #fde9e3;
+  --color-tomato-ink: #b8361f;
+  /* Basilic — succès, frais. */
+  --color-basil: #3fa34d;
+  --color-basil-strong: #2a7f37;
+  --color-basil-soft: #e4f3e5;
+  --color-basil-ink: #24732f;
+  /* Safran — accent, alerte douce (texte foncé sur aplat). */
+  --color-saffron: #f2b134;
+  --color-saffron-strong: #f2b134;
+  --color-saffron-soft: #fdf1d6;
+  --color-saffron-ink: #8a5a00;
+  /* Myrtille — information. */
+  --color-blueberry: #4f6bed;
+  --color-blueberry-strong: #4560e0;
+  --color-blueberry-soft: #e8ecfd;
+  --color-blueberry-ink: #3349c4;
+  /* Aubergine — secondaire. */
+  --color-aubergine: #6b3fa0;
+  --color-aubergine-strong: #6b3fa0;
+  --color-aubergine-soft: #f0e8f8;
+  --color-aubergine-ink: #5a2e8f;
+  /* Danger — suppressions, erreurs (distinct de la tomate de marque). */
+  --color-danger: #b42318;
+  --color-danger-strong: #b42318;
+  --color-danger-soft: #fde7e4;
+  --color-danger-ink: #a51f15;
+
+  --radius-4xl: 2rem;
+
+  --shadow-soft: 0 1px 2px rgb(74 46 24 / 0.05), 0 2px 8px -2px rgb(74 46 24 / 0.06);
+  --shadow-card: 0 1px 2px rgb(74 46 24 / 0.04), 0 6px 20px -8px rgb(74 46 24 / 0.12);
+  --shadow-lift: 0 2px 4px rgb(74 46 24 / 0.05), 0 14px 34px -12px rgb(74 46 24 / 0.22);
+  --shadow-pop: 0 10px 30px -10px rgb(43 33 24 / 0.28), 0 24px 60px -20px rgb(43 33 24 / 0.3);
+  --shadow-glow: 0 6px 18px -6px rgb(212 66 43 / 0.55);
+
+  --ease-out-soft: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+
+  --animate-float: k-float 6s ease-in-out infinite;
+  --animate-shimmer: k-shimmer 1.6s ease-in-out infinite;
+  --animate-pop-in: k-pop-in 0.35s var(--ease-spring) both;
+  --animate-wiggle: k-wiggle 2.4s ease-in-out infinite;
+}
+
+/* Animations (hors @theme pour être toujours émises, y compris via animate-[…]). */
+@keyframes k-float {
+  0%,
+  100% {
+    transform: translateY(0) rotate(var(--k-rotate, 0deg));
+  }
+  50% {
+    transform: translateY(-6px) rotate(calc(var(--k-rotate, 0deg) + 3deg));
+  }
+}
+@keyframes k-shimmer {
+  0% {
+    background-position: 120% 0;
+  }
+  100% {
+    background-position: -20% 0;
+  }
+}
+@keyframes k-pop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.85);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@keyframes k-wiggle {
+  0%,
+  80%,
+  100% {
+    transform: rotate(0deg);
+  }
+  85% {
+    transform: rotate(-8deg);
+  }
+  90% {
+    transform: rotate(7deg);
+  }
+  95% {
+    transform: rotate(-4deg);
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * Thème sombre : mêmes noms, valeurs ajustées (contrastes AA vérifiés).
+ * ------------------------------------------------------------------------- */
+[data-theme='dark'] {
+  color-scheme: dark;
+  --color-canvas: #17120f;
+  --color-surface: #221b17;
+  --color-surface-2: #2b231e;
+  --color-surface-3: #352b25;
+  --color-ink: #f6ece3;
+  --color-ink-soft: #b9aa9d;
+  --color-ink-faint: #8f8075;
+  --color-line: #342a24;
+  --color-line-strong: #46392f;
+  --color-ring: #ff8f73;
+  --color-overlay: rgb(0 0 0 / 0.62);
+
+  --color-tomato: #f0664d;
+  --color-tomato-strong: #d4422b;
+  --color-tomato-soft: #3a221b;
+  --color-tomato-ink: #ff9a80;
+  --color-basil: #55b862;
+  --color-basil-strong: #2a7f37;
+  --color-basil-soft: #1f2e20;
+  --color-basil-ink: #7bd487;
+  --color-saffron: #f5c35a;
+  --color-saffron-strong: #f2b134;
+  --color-saffron-soft: #3a2e17;
+  --color-saffron-ink: #f5c35a;
+  --color-blueberry: #7088ff;
+  --color-blueberry-strong: #4560e0;
+  --color-blueberry-soft: #1e2340;
+  --color-blueberry-ink: #9db0ff;
+  --color-aubergine: #9a6fd1;
+  --color-aubergine-strong: #7b4db3;
+  --color-aubergine-soft: #2d2140;
+  --color-aubergine-ink: #c9a6f5;
+  --color-danger: #f0605a;
+  --color-danger-strong: #a92620;
+  --color-danger-soft: #3b1a18;
+  --color-danger-ink: #ff9b94;
+
+  --shadow-soft: 0 1px 2px rgb(0 0 0 / 0.3), 0 2px 8px -2px rgb(0 0 0 / 0.35);
+  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.35), 0 8px 24px -10px rgb(0 0 0 / 0.55);
+  --shadow-lift: 0 2px 4px rgb(0 0 0 / 0.35), 0 16px 38px -12px rgb(0 0 0 / 0.65);
+  --shadow-pop: 0 12px 34px -10px rgb(0 0 0 / 0.6), 0 28px 70px -20px rgb(0 0 0 / 0.7);
+  --shadow-glow: 0 6px 18px -6px rgb(240 102 77 / 0.45);
+}
+
+[data-theme='light'] {
+  color-scheme: light;
+}
+
+/* Décalage bas de l'application : barre d'onglets mobile (68 px) + zone sûre. */
+:root {
+  --app-bottom-offset: env(safe-area-inset-bottom, 0px);
+}
+:root:has([data-app-shell]) {
+  --app-bottom-offset: calc(68px + env(safe-area-inset-bottom, 0px));
+}
+@media (min-width: 1024px) {
+  :root:has([data-app-shell]) {
+    --app-bottom-offset: env(safe-area-inset-bottom, 0px);
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * Base
+ * ------------------------------------------------------------------------- */
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+    background-color: var(--color-canvas);
+  }
+
+  body {
+    min-height: 100dvh;
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    overflow-x: hidden;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    text-wrap: balance;
+  }
+
+  p {
+    text-wrap: pretty;
+  }
+
+  ::selection {
+    background-color: color-mix(in oklab, var(--color-tomato) 28%, transparent);
+    color: inherit;
+  }
+
+  :focus {
+    outline: none;
+  }
+
+  :focus-visible {
+    outline: 2.5px solid var(--color-ring);
+    outline-offset: 2px;
+  }
+
+  button,
+  [role='button'],
+  label[for],
+  summary {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  [aria-disabled='true'] {
+    cursor: not-allowed;
+  }
+
+  input::placeholder,
+  textarea::placeholder {
+    color: var(--color-ink-faint);
+    opacity: 1;
+  }
+
+  /* Pas de flèches natives sur les champs numériques (NumberStepper fournit les siennes). */
+  input[type='number']::-webkit-inner-spin-button,
+  input[type='number']::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+  input[type='number'] {
+    -moz-appearance: textfield;
+    appearance: textfield;
+  }
+
+  input[type='search']::-webkit-search-cancel-button,
+  input[type='search']::-webkit-search-decoration {
+    -webkit-appearance: none;
+  }
+
+  /* Barres de défilement fines et chaudes. */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-line-strong) transparent;
+  }
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background-color: var(--color-line-strong);
+    border-radius: 999px;
+    border: 3px solid transparent;
+    background-clip: content-box;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background-color: var(--color-ink-faint);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * Utilitaires
+ * ------------------------------------------------------------------------- */
+
+/* Zones sûres iOS (encoche, barre d'accueil). */
+@utility pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+@utility pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+@utility pl-safe {
+  padding-left: env(safe-area-inset-left, 0px);
+}
+@utility pr-safe {
+  padding-right: env(safe-area-inset-right, 0px);
+}
+@utility mb-safe {
+  margin-bottom: env(safe-area-inset-bottom, 0px);
+}
+@utility top-safe {
+  top: env(safe-area-inset-top, 0px);
+}
+@utility bottom-safe {
+  bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/*
+ * Décalage bas de l'application : hauteur de la barre d'onglets mobile + zone sûre
+ * (0 + zone sûre sur desktop). Défini par AppShell dans --app-bottom-offset.
+ *   className="fixed bottom-app"   -> collé juste au-dessus de la barre d'onglets
+ *   style={{ bottom: 'calc(var(--app-bottom-offset) + 1rem)' }}
+ */
+@utility bottom-app {
+  bottom: var(--app-bottom-offset, env(safe-area-inset-bottom, 0px));
+}
+
+/* Chiffres tabulaires (prix, compteurs). */
+@utility tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Masquer la barre de défilement (carrousels horizontaux) tout en gardant le défilement. */
+@utility no-scrollbar {
+  scrollbar-width: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+/* Texture « papier » très légère pour les grandes surfaces décoratives. */
+@utility bg-grain {
+  background-image: radial-gradient(color-mix(in oklab, var(--color-ink) 7%, transparent) 0.7px, transparent 0.7px);
+  background-size: 7px 7px;
+}
+
+/* Fond squelette animé. */
+@utility skeleton-shimmer {
+  background-color: var(--color-surface-3);
+  background-image: linear-gradient(
+    100deg,
+    transparent 30%,
+    color-mix(in oklab, var(--color-surface) 65%, transparent) 50%,
+    transparent 70%
+  );
+  background-size: 200% 100%;
+  animation: var(--animate-shimmer);
+}
+
+/* Fraunces : optique automatique et terminaisons légèrement adoucies. */
+.font-display {
+  font-optical-sizing: auto;
+  font-variation-settings: 'SOFT' 50, 'WONK' 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * Sonner (toasts) aux couleurs de Kourses, clair comme sombre.
+ * ------------------------------------------------------------------------- */
+[data-sonner-toaster] {
+  --border-radius: 1rem;
+  font-family: var(--font-sans);
+}
+[data-sonner-toaster] [data-sonner-toast] {
+  font-family: var(--font-sans);
+  box-shadow: var(--shadow-lift);
+}
+html[data-theme='light'] [data-sonner-toaster] {
+  --normal-bg: #ffffff;
+  --normal-border: #f0e3d5;
+  --normal-text: #2b2118;
+}
+html[data-theme='dark'] [data-sonner-toaster] {
+  --normal-bg: #2b231e;
+  --normal-border: #46392f;
+  --normal-text: #f6ece3;
+  --success-bg: #1f2e20;
+  --success-border: #2e4a31;
+  --success-text: #9be3a5;
+  --error-bg: #3a221b;
+  --error-border: #5a2f24;
+  --error-text: #ffb4a3;
+  --warning-bg: #3a2e17;
+  --warning-border: #5a4620;
+  --warning-text: #f8d488;
+  --info-bg: #1e2340;
+  --info-border: #303a6a;
+  --info-text: #b8c6ff;
+}

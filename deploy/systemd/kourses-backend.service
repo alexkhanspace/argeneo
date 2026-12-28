@@ -1,0 +1,71 @@
+# =============================================================================
+# Kourses — backend Node.js (Fastify), service systemd natif (sans Docker).
+# Installé par deploy/provision.sh dans /etc/systemd/system/.
+# Journaux :  journalctl -u kourses-backend -f
+# =============================================================================
+[Unit]
+Description=Kourses — backend Node.js (API sur 127.0.0.1:8081)
+Documentation=https://courses.argeneo.fr
+After=network-online.target postgresql.service
+Wants=network-online.target postgresql.service
+# Pas plus de 10 démarrages en 5 minutes (évite une boucle de crash).
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=kourses
+Group=kourses
+
+# Secrets et réglages (0600, créé par provision.sh), puis version de la release
+# (écrite par deploy.sh) : /api/health renvoie cette version.
+EnvironmentFile=/etc/kourses/kourses.env
+EnvironmentFile=-/opt/kourses/backend/release.env
+Environment=NODE_ENV=production
+
+WorkingDirectory=/opt/kourses/backend
+# Tas V8 plafonné sous MemoryMax pour que le ramasse-miettes agisse avant
+# l'OOM-killer ; sources maps pour des traces d'erreur lisibles.
+ExecStart=/usr/bin/node --max-old-space-size=320 --enable-source-maps dist/server.js
+
+Restart=on-failure
+RestartSec=5
+# Migrations SQL appliquées au démarrage : laisser un peu de marge.
+TimeoutStartSec=90
+TimeoutStopSec=20
+SyslogIdentifier=kourses
+
+# --- Ressources : le VPS (3,5 Go) est partagé avec Argeneo et PostgreSQL -----
+MemoryMax=450M
+TasksMax=256
+LimitNOFILE=8192
+
+# --- Durcissement --------------------------------------------------------------
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+# Seules écritures autorisées : photos des recettes (KOURSES_MEDIA_DIR).
+ReadWritePaths=/var/lib/kourses
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+# AF_NETLINK : utilisé par getaddrinfo() (résolution DNS vers Gemini / Open Food Facts).
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+UMask=0027
+# MemoryDenyWriteExecute n'est PAS activé : le JIT de V8 en a besoin.
+
+[Install]
+WantedBy=multi-user.target

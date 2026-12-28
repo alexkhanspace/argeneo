@@ -1,6 +1,6 @@
 import type { HouseholdSettings, Uuid } from '@shared/api-types';
 import type { Queryable } from '../../db/pool';
-import { ALLERGENS, DIETS } from '../../domain/reference';
+import { ACTIVITY_LEVELS, ALLERGENS, DIETS, GOALS } from '../../domain/reference';
 import { todayParis } from '../../lib/dates';
 
 /**
@@ -70,17 +70,31 @@ export async function buildHouseholdContext(db: Queryable, householdId: Uuid): P
   };
 }
 
+const activityLabel = new Map<string, string>(ACTIVITY_LEVELS.map((a) => [a.code, a.label.toLowerCase()]));
+const goalLabel = new Map<string, string>(GOALS.map((g) => [g.code, g.label.toLowerCase()]));
+
+/** « lundi 28 décembre 2026 » pour une date AAAA-MM-JJ (aide Gemini à résoudre « jeudi », « demain »…). */
+function longFrenchDate(iso: string): string | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  if (!m) return null;
+  return new Intl.DateTimeFormat('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }).format(
+    new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])),
+  );
+}
+
 /** Rendu texte compact (français) à insérer dans un prompt. */
 export function contextToPrompt(ctx: HouseholdPromptContext): string {
   const lines: string[] = [];
   lines.push(`Date du jour : ${ctx.today}.`);
+  const longDate = longFrenchDate(ctx.today);
+  if (longDate) lines.push(`Nous sommes le ${longDate}.`);
   lines.push(`Foyer de ${ctx.persons.length} personne(s) :`);
   for (const p of ctx.persons) {
     const bits = [
       p.age != null ? `${p.age} ans` : null,
       p.sex === 'f' ? 'femme' : p.sex === 'm' ? 'homme' : null,
-      `activité ${p.activity}`,
-      p.goal !== 'maintain' ? `objectif ${p.goal}` : null,
+      `activité : ${activityLabel.get(p.activity) ?? p.activity}`,
+      p.goal !== 'maintain' ? `objectif : ${goalLabel.get(p.goal) ?? p.goal}` : null,
       p.allergens.length ? `ALLERGIES : ${p.allergens.join(', ')}` : null,
       p.diets.length ? `régime : ${p.diets.join(', ')}` : null,
       p.likes.length ? `aime : ${p.likes.join(', ')}` : null,

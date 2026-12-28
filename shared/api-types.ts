@@ -296,6 +296,21 @@ export interface BudgetAdvice {
   perPerson: { personId: Uuid; name: string; weeklyCents: number; portionFactor: number }[];
   /** Explication courte en français de la méthode de calcul. */
   explanation: string;
+  /** Origine de historyAvgCents : tickets réels (`expenses`) ou coût estimé des menus (`estimated`) ; null sans historique. */
+  historySource?: 'expenses' | 'estimated' | null;
+  /** Nombre de semaines prises en compte dans historyAvgCents (0 sans historique). */
+  historyWeeks?: number;
+  /** Paramètres de la méthode pour le niveau retenu (affichage du détail). */
+  method?: {
+    /** Repas planifiés par personne et par semaine (créneaux × 7). */
+    mealsPerWeek: number;
+    /** Coût d'une portion adulte pour un déjeuner ou un dîner (centimes). */
+    mainPortionCents: number;
+    /** Coût d'une portion adulte pour un petit-déjeuner (centimes). */
+    breakfastPortionCents: number;
+    /** Majoration pour le reste (goûters, condiments, produits de base), en %. */
+    extrasPercent: number;
+  };
 }
 
 // =============================================================================
@@ -319,6 +334,52 @@ export interface ProductOfferDto {
   nivactif: number | null;
   available: boolean;
   updatedAt: IsoDateTime;
+  /** Colonne « statut » de l'export unifié (0–3, sens non documenté), null si absente. */
+  statut?: number | null;
+  /** Promotion de cette offre (export unifié), null si aucune. */
+  promo?: ProductPromo | null;
+}
+
+/**
+ * Mécanique principale d'une promotion Leclerc :
+ *  - price_cut : BAISSE DE PRIX, le prix en rayon est déjà baissé (prix habituel = regularPriceCents) ;
+ *  - instant_discount : REMISE IMMÉDIATE (BRI, bon de réduction immédiate) déduite en caisse ;
+ *  - loyalty : TICKET E.LECLERC, avantage crédité sur la carte, le prix payé ne change pas ;
+ *  - highlight : MISE EN AVANT, produit mis en avant (offre de lot éventuelle dans `benefit`), pas de remise ;
+ *  - other : type inconnu.
+ * Combinaisons : « BAISSE DE PRIX + REMISE IMMEDIATE » -> instant_discount (remise calculée depuis le prix
+ * habituel) ; « BAISSE DE PRIX + TICKET E.LECLERC » -> l'avantage le plus fort des deux.
+ */
+export type PromoKind = 'price_cut' | 'instant_discount' | 'loyalty' | 'highlight' | 'other';
+
+export interface ProductPromo {
+  kind: PromoKind;
+  /** Libellé Leclerc brut (« BAISSE DE PRIX + REMISE IMMEDIATE »). */
+  type: string;
+  /** Nom de l'opération commerciale (« DEPENSER MOINS 29 REVEILLON »), null si absent. */
+  label: string | null;
+  startsOn: IsoDate | null;
+  endsOn: IsoDate | null;
+  /** Prix habituel (hors promotion), en centimes. */
+  regularPriceCents: number | null;
+  /**
+   * Remise en % (1 décimale) : price_cut / instant_discount = baisse du prix payé par rapport au prix
+   * habituel ; loyalty = part du prix créditée sur la carte ; null pour highlight / other.
+   */
+  discountPct: number | null;
+  /** Avantage lisible (« Remise immédiate de 34 % en caisse », « 20 % crédités sur la carte E.Leclerc »…). */
+  benefit: string | null;
+  /**
+   * Prix payé en caisse par article quand la promotion s'applique (dès `minQuantity` articles) :
+   * prix remisé pour instant_discount, prix en rayon pour price_cut / loyalty, null sinon.
+   */
+  effectivePriceCents: number | null;
+  /** Promotion en cours aujourd'hui (Europe/Paris), bornes incluses. */
+  active: boolean;
+  /** Nombre d'articles à acheter pour bénéficier de la remise (ex. « BRI: 6.42 E / 2 UVC » -> 2). */
+  minQuantity?: number | null;
+  /** Montant crédité sur la carte E.Leclerc (« TEL: 1.20 Eur. »), en centimes. */
+  ticketCents?: number | null;
 }
 
 export interface ProductSummary {
@@ -340,6 +401,17 @@ export interface ProductSummary {
   unitPriceCents: number | null;
   unitPriceUnit: 'kg' | 'l' | 'piece' | null;
   available: boolean;
+  /** Produit personnel du foyer (créé à la main ou par le pack de produits frais), absent des exports Leclerc. */
+  custom?: boolean;
+  /** Prix indicatif (pack de produits frais) à ajuster par le foyer. */
+  priceIsEstimate?: boolean;
+  /** Promotion de l'offre retenue (même source que priceCents), active ou non ; null si aucune. */
+  promo?: ProductPromo | null;
+  /**
+   * Prix payé pour un article : prix remisé si une remise immédiate est active dès 1 article,
+   * sinon priceCents. priceCents reste le prix en rayon.
+   */
+  effectivePriceCents?: number | null;
 }
 
 export interface ProductDetail extends ProductSummary {
@@ -351,6 +423,10 @@ export interface ProductDetail extends ProductSummary {
   allergens: AllergenCode[];
   nutriscore: string | null;
   packSource: 'parsed' | 'manual' | 'gemini' | 'off' | null;
+  /** Dernière interrogation d'Open Food Facts (null si jamais). */
+  offCheckedAt?: IsoDateTime | null;
+  /** false : pas de code-barres public (EAN interne « 2… » ou produit personnel), Open Food Facts inutilisable. */
+  offEligible?: boolean;
 }
 
 export interface UpdateProductRequest {
@@ -359,11 +435,39 @@ export interface UpdateProductRequest {
   packCount?: number | null;
   rayon?: RayonCode;
   isFood?: boolean;
+  /** Produit personnel uniquement : nouveau libellé. */
+  label?: string;
+  /** Produit personnel uniquement : prix (centimes), null pour l'effacer. Lève le statut « prix indicatif ». */
+  priceCents?: number | null;
+}
+
+/** POST /api/catalog/products : produit personnel du foyer (fruits et légumes en vrac, boucherie à la coupe…). */
+export interface CreateProductRequest {
+  label: string;
+  rayon?: RayonCode; // défaut 'autre'
+  /** Défaut : celui du rayon. */
+  isFood?: boolean;
+  priceCents?: number | null;
+  /** Contenance ; si absente, elle est lue dans le libellé quand c'est possible (« 1 kg », « x6 »). */
+  packQty?: number | null;
+  packUnit?: BaseUnit | null;
+  packCount?: number | null;
+}
+
+/** POST /api/catalog/fresh-pack : produits frais courants à prix indicatifs (idempotent). */
+export interface FreshPackResponse {
+  created: number;
+  /** Déjà présents dans le foyer (non modifiés). */
+  skipped: number;
+  products: ProductSummary[];
 }
 
 export interface CatalogImportDto {
   id: Uuid;
-  source: PriceSource;
+  /** 'unified' : export unifié (colonne « site ») contenant les deux sources. */
+  source: PriceSource | 'unified';
+  /** Sources effectivement présentes dans le fichier (renseigné en fin d'import). */
+  sources?: PriceSource[];
   filename: string | null;
   status: 'running' | 'done' | 'failed';
   rowsTotal: number;
@@ -373,6 +477,12 @@ export interface CatalogImportDto {
   error: string | null;
   startedAt: IsoDateTime;
   finishedAt: IsoDateTime | null;
+  /** Produits créés (nouveaux EAN). */
+  newProducts?: number;
+  /** Lignes importées mais non disponibles (nivactif hors 1, 2, 3). */
+  unavailableRows?: number;
+  /** Offres de cette source absentes du fichier, passées indisponibles. */
+  retiredOffers?: number;
 }
 
 export interface CatalogStats {
@@ -382,6 +492,10 @@ export interface CatalogStats {
   byRayon: { rayon: RayonCode; count: number }[];
   withPackSize: number;
   withNutrition: number;
+  /** Produits personnels du foyer. */
+  customProducts?: number;
+  /** Produits ayant une offre disponible en promotion active aujourd'hui. */
+  activePromos?: number;
 }
 
 export interface ProductSearchQuery {
@@ -390,6 +504,18 @@ export interface ProductSearchQuery {
   food?: boolean;
   /** true (défaut) : seulement les produits disponibles (nivactif 1, 2 ou 3). */
   availableOnly?: boolean;
+  /** true : seulement les produits personnels du foyer ; false : seulement le catalogue Leclerc. */
+  custom?: boolean;
+  /** true : seulement les produits dont l'offre retenue est en promotion active. */
+  promo?: boolean;
+  page?: number;
+  pageSize?: number; // défaut 30, max 100
+}
+
+/** GET /api/catalog/promos : promotions actives (remise décroissante, alimentaire d'abord). */
+export interface PromoListQuery {
+  food?: boolean;
+  rayon?: RayonCode;
   page?: number;
   pageSize?: number; // défaut 30, max 100
 }
@@ -433,6 +559,8 @@ export interface IngredientDto extends IngredientInput {
   productLinkConfirmed: boolean;
   /** Coût de la quantité utilisée (proportionnel), null si non chiffrable. */
   costCents: number | null;
+  /** Ne s'achète pas (eau du robinet) : coût nul, jamais ajouté aux courses. */
+  notPurchased?: boolean;
 }
 
 export interface RecipeInput {
@@ -487,6 +615,12 @@ export interface RecipeSummary {
   avgRating: number | null;
   ingredientCount: number;
   updatedAt: IsoDateTime;
+  /** Part des ingrédients chiffrée (0–1) pour costCents. */
+  costCoverage?: number;
+  /** Recette archivée (supprimée de la liste, encore référencée par d'anciens repas). */
+  archived?: boolean;
+  /** Origine de la photo : générée par Gemini ou envoyée par le foyer. */
+  imageSource?: 'generated' | 'upload' | null;
 }
 
 export interface RecipeDetail extends RecipeSummary {
@@ -507,6 +641,24 @@ export interface RecipeDetail extends RecipeSummary {
 export interface RecipeDraft extends RecipeInput {
   /** Ce que Gemini a compris / hypothèses faites, à relire. */
   assumptions?: string[];
+  /** Transcription de la dictée (envoi audio). */
+  transcript?: string;
+}
+
+/** PATCH /api/recipes/:id */
+export interface UpdateRecipeRequest {
+  isFavorite?: boolean;
+  frequency?: RecipeFrequency | null;
+  /** false : restaure une recette archivée (annuler une suppression). */
+  archived?: boolean;
+}
+
+/** POST /api/recipes/starter-pack : grands classiques familiaux (idempotent, sans doublon de titre). */
+export interface StarterPackResponse {
+  created: number;
+  /** Déjà présents dans le foyer (même titre), non modifiés. */
+  skipped: number;
+  recipes: RecipeSummary[];
 }
 
 export interface RecipeListQuery {
@@ -541,6 +693,15 @@ export interface IngredientMatchResponse {
   linked: ProductSummary | null;
   confirmed: boolean;
   candidates: IngredientMatchCandidate[];
+  /** Origine du lien : choisi par le foyer, par Gemini ou automatiquement ; null sans lien. */
+  source?: 'auto' | 'gemini' | 'user' | null;
+  /** Ne s'achète pas (eau du robinet) : aucun produit nécessaire. */
+  notPurchased?: boolean;
+}
+
+/** PUT /api/ingredients/links/:ingredientKey — null oublie le lien (retour au rapprochement automatique). */
+export interface SetIngredientLinkRequest {
+  productId: number | null;
 }
 
 // =============================================================================
@@ -574,6 +735,16 @@ export interface MealDto {
   feedback: FeedbackDto[];
   /** Avertissements (allergène d'un présent, temps trop long…). */
   warnings: string[];
+  /** Titre affichable : titleOverride, sinon titre de la recette, « Restes : … », « Repas à l'extérieur », « Repas libre » ou « À planifier ». */
+  title?: string;
+  /** Lundi de la semaine du repas. */
+  weekStart?: IsoDate;
+  /** Portions calculées (présents × facteur + invités), avant forçage et restes. */
+  computedServings?: number;
+  /** Portions cuisinées en plus pour des repas « restes » prévus (déjà incluses dans `servings`). */
+  leftoverServings?: number;
+  /** Repas « restes » : repas d'origine (même semaine), null si inconnu. */
+  leftoversOf?: { mealId: Uuid; date: IsoDate; slot: MealSlot; recipe: RecipeSummary | null } | null;
 }
 
 export interface WeekDayDto {
@@ -601,6 +772,10 @@ export interface WeekDetail extends WeekSummary {
   absences: AbsenceDto[];
   /** Ingrédients du placard proches de la DLC utilisés par le menu. */
   usesExpiringItems: { pantryItemId: Uuid; label: string; expiryDate: IsoDate | null }[];
+  /** Créneaux planifiés par le foyer (affichage de la grille). */
+  slots?: MealSlot[];
+  /** Repas encore « à planifier » (créneau de recette sans recette). */
+  toPlanCount?: number;
 }
 
 export interface GenerateWeekRequest {
@@ -613,6 +788,8 @@ export interface GenerateWeekRequest {
   mealIds?: Uuid[];
   /** Nombre max de nouvelles recettes (défaut : réglage du foyer, sinon 1). */
   newRecipesMax?: number;
+  /** false : planification heuristique sans Gemini (défaut true). */
+  useAi?: boolean;
 }
 
 export interface UpdateWeekRequest {
@@ -629,6 +806,8 @@ export interface UpdateMealRequest {
   servingsOverride?: number | null;
   locked?: boolean;
   note?: string | null;
+  /** Repas « restes » : repas d'origine (même semaine, plus tôt) ; absent = repas précédent deviné, null = aucun. */
+  leftoversOfMealId?: Uuid | null;
 }
 
 export type SwapMode = 'other' | 'cheaper' | 'faster' | 'healthier' | 'use_expiring';
@@ -653,12 +832,16 @@ export interface SkipMealRequest {
   action: 'postpone' | 'cancel';
   targetDate?: IsoDate;
   targetSlot?: MealSlot;
+  /** cancel : mettre les ingrédients au placard (défaut true ; false si les courses n'ont pas été faites). */
+  addToPantry?: boolean;
 }
 
 export interface SkipMealResponse {
   meal: MealDto;
   movedTo: MealDto | null;
   pantryItemsCreated: PantryItemDto[];
+  /** postpone vers un créneau occupé : repas libre qui a reçu la recette décalée. */
+  displaced?: MealDto | null;
 }
 
 export interface MoveMealRequest {
@@ -696,6 +879,8 @@ export interface AbsenceDto {
   endDate: IsoDate;
   slots: MealSlot[];
   note: string | null;
+  /** Prénom de la personne. */
+  personName?: string;
 }
 
 // =============================================================================
@@ -709,11 +894,15 @@ export interface ShoppingItemDto {
   product: ProductSummary | null;
   label: string;
   ingredientKey: string | null;
+  /** Besoin restant à acheter (lignes « menu », après déduction du placard), en unité de base. */
   neededQty: number | null;
   baseUnit: BaseUnit | null;
+  /** Quantité lisible (« 2 paquets · 750 g nécessaires (250 g au placard) », ou texte saisi). */
   quantityText: string | null;
   packages: number;
+  /** Prix d'un conditionnement (remise immédiate active déduite), null si inconnu. */
   priceCents: number | null;
+  /** packages × priceCents (remise par lot comprise), null si prix inconnu. */
   estimatedCents: number | null;
   rayon: RayonCode;
   isFood: boolean;
@@ -722,6 +911,11 @@ export interface ShoppingItemDto {
   usedFor: { mealId: Uuid; date: IsoDate; slot: MealSlot; title: string }[];
   checked: boolean;
   note: string | null;
+  /** Coché à (null si non coché). */
+  checkedAt?: IsoDateTime | null;
+  /** Article récurrent à l'origine de la ligne (source 'recurring'). */
+  recurringItemId?: Uuid | null;
+  createdAt?: IsoDateTime;
 }
 
 export interface ShoppingListSummary {
@@ -734,15 +928,54 @@ export interface ShoppingListSummary {
   estimatedCents: number;
   createdAt: IsoDateTime;
   completedAt: IsoDateTime | null;
+  /** Dernière génération depuis le menu, null si jamais générée. */
+  generatedAt?: IsoDateTime | null;
+  /** Montant du ticket (dépense rattachée à la liste), null sinon. */
+  actualCents?: number | null;
+}
+
+/** Bilan de la dernière génération depuis le menu (POST /shopping/lists/from-week/:start). */
+export interface ShoppingGenerationInfo {
+  weekStart: IsoDate;
+  generatedAt: IsoDateTime;
+  /** Repas pris en compte (prévus avec une recette, à venir sauf includePastMeals). */
+  mealCount: number;
+  /** Lignes « menu » de la liste après génération. */
+  menuItemCount: number;
+  /** Lignes « menu » cochées conservées (même clé). */
+  keptCheckedCount: number;
+  /** Articles récurrents ajoutés. */
+  recurringAdded: string[];
+  /** Produits de base non ajoutés (sel, poivre, huile…) : `includeStaples: true` pour les ajouter. */
+  skippedStaples: string[];
+  /** Ingrédients facultatifs non ajoutés : `includeOptional: true` pour les ajouter. */
+  skippedOptional: string[];
+  /** Besoins couverts par le placard : ligne retirée (`fully`) ou réduite. */
+  pantry: { label: string; pantryLabel: string; fully: boolean }[];
 }
 
 export interface ShoppingListDetail extends ShoppingListSummary {
   items: ShoppingItemDto[];
-  /** Totaux par rayon (centimes). */
-  byRayon: { rayon: RayonCode; count: number; estimatedCents: number }[];
+  /** Totaux par rayon (centimes), dans l'ordre de parcours du magasin. */
+  byRayon: { rayon: RayonCode; count: number; estimatedCents: number; checkedCount?: number }[];
   budgetCents: number | null;
   foodEstimatedCents: number;
   nonFoodEstimatedCents: number;
+  /** Total estimé des articles cochés (« dans le caddie »). */
+  checkedEstimatedCents?: number;
+  /** Articles sans prix connu (non comptés dans les totaux). */
+  unpricedCount?: number;
+  /** Semaine de menu liée : coût estimé des repas (centimes), null si inconnu. */
+  weekEstimatedCostCents?: number | null;
+  lastGeneration?: ShoppingGenerationInfo | null;
+  /** Réponse de POST /complete uniquement. */
+  completion?: { expenseId: Uuid | null; pantryItemsCreated: number; carriedOver: number };
+}
+
+/** GET /shopping/lists */
+export interface ShoppingListsQuery {
+  status?: 'active' | 'done' | 'archived';
+  limit?: number; // défaut 30, max 100
 }
 
 export interface AddShoppingItemRequest {
@@ -751,6 +984,7 @@ export interface AddShoppingItemRequest {
   quantityText?: string | null;
   packages?: number;
   note?: string | null;
+  /** manual (défaut), voice, missing ou recurring ; 'menu' est réservé à la génération. */
   source?: ShoppingItemSource;
   rayon?: RayonCode;
   isFood?: boolean;
@@ -763,6 +997,13 @@ export interface UpdateShoppingItemRequest {
   quantityText?: string | null;
   note?: string | null;
   productId?: number | null;
+  rayon?: RayonCode;
+  isFood?: boolean;
+  /**
+   * Avec productId : mémoriser ce produit pour l'ingrédient (recettes, prochaines listes).
+   * Défaut true pour une ligne « menu », false sinon.
+   */
+  rememberProduct?: boolean;
 }
 
 export interface GenerateListRequest {
@@ -772,6 +1013,12 @@ export interface GenerateListRequest {
   subtractPantry?: boolean;
   /** Ajouter les articles récurrents dus (défaut true). */
   includeRecurring?: boolean;
+  /** Ajouter aussi les produits de base (sel, poivre, huile, épices…) (défaut false). */
+  includeStaples?: boolean;
+  /** Ajouter aussi les ingrédients facultatifs (défaut false). */
+  includeOptional?: boolean;
+  /** Compter aussi les repas déjà passés de la semaine (défaut false). */
+  includePastMeals?: boolean;
 }
 
 export interface CompleteListRequest {
@@ -779,6 +1026,8 @@ export interface CompleteListRequest {
   actualTotalCents?: number | null;
   /** Mettre les articles alimentaires cochés au placard (défaut false). */
   moveToPantry?: boolean;
+  /** Reporter les articles non cochés sur la nouvelle liste active (défaut false). */
+  carryOverUnchecked?: boolean;
 }
 
 export interface RecurringItemInput {
@@ -811,6 +1060,12 @@ export interface ReportMissingResponse {
   item: ShoppingItemDto;
   /** Si mealId fourni : suggestions de remplacement (Gemini ou heuristique). */
   suggestions: { kind: 'substitute' | 'other_recipe'; text: string; recipeId?: Uuid }[];
+  /** true : l'article était déjà sur la liste (pas de doublon). */
+  alreadyListed?: boolean;
+  /** Articles du placard passés « utilisé » (il n'y en a plus). */
+  pantryItemsUsed?: PantryItemDto[];
+  /** Origine des remplacements proposés, null sans repas. */
+  suggestionsSource?: 'gemini' | 'heuristic' | null;
 }
 
 // =============================================================================
@@ -828,6 +1083,8 @@ export interface PantryItemInput {
   expiryDate?: IsoDate | null;
   expiryKind?: 'dlc' | 'ddm' | null;
   addedVia?: 'manual' | 'voice' | 'skipped_meal' | 'shopping';
+  /** Renseigné par POST /pantry/parse : expression de date comprise (« le 5 », « mardi »). Ignoré à l'enregistrement. */
+  dateText?: string | null;
 }
 
 export interface PantryItemDto {
@@ -845,6 +1102,12 @@ export interface PantryItemDto {
   addedVia: 'manual' | 'voice' | 'skipped_meal' | 'shopping';
   status: 'available' | 'used' | 'thrown';
   createdAt: IsoDateTime;
+  /** Quantité dans l'unité de base (g, ml, pièce), null si non convertible. */
+  quantityBase?: number | null;
+  baseUnit?: BaseUnit | null;
+  /** Date de passage en « utilisé » ou « jeté », null sinon. */
+  consumedAt?: IsoDateTime | null;
+  updatedAt?: IsoDateTime;
 }
 
 export interface UpdatePantryItemRequest extends Partial<PantryItemInput> {
@@ -858,6 +1121,35 @@ export interface PantryParseRequest {
 export interface PantryParseResponse {
   transcript: string;
   items: PantryItemInput[];
+  /** gemini : analyse par l'IA ; rules : analyse simplifiée de repli (texte uniquement). */
+  source?: 'gemini' | 'rules';
+  /** Avertissement à afficher (ex. analyse simplifiée), null sinon. */
+  notice?: string | null;
+}
+
+export interface PantryListQuery {
+  /** Défaut available ; all = tous les statuts. */
+  status?: 'available' | 'used' | 'thrown' | 'all';
+  location?: PantryLocation;
+}
+
+/** GET /pantry/stats : bilan anti-gaspillage d'une période (défaut : mois en cours). */
+export interface PantryStats {
+  from: IsoDate;
+  to: IsoDate;
+  /** Articles ajoutés pendant la période. */
+  added: number;
+  /** Articles marqués « utilisé » / « jeté » pendant la période. */
+  used: number;
+  thrown: number;
+  /** État actuel du placard. */
+  available: number;
+  /** Disponibles dont la date est dépassée. */
+  expired: number;
+  /** Disponibles à consommer dans les 3 jours (aujourd'hui compris, dépassés exclus). */
+  expiringSoon: number;
+  /** Disponibles par emplacement. */
+  byLocation: Record<PantryLocation, number>;
 }
 
 // =============================================================================
@@ -866,11 +1158,17 @@ export interface PantryParseResponse {
 
 export type MemoryCategory = 'preference' | 'habit' | 'constraint' | 'health' | 'kitchen' | 'other';
 
+/** Origine d'un fait : saisie, voix (« retiens que… »), avis, proposition de l'IA ou des règles de l'app. */
+export type MemoryFactSource = 'user' | 'voice' | 'feedback' | 'gemini' | 'system';
+
 export interface MemoryFactInput {
   text: string;
   personId?: Uuid | null;
+  /** Défaut : deviné d'après le texte (habitude, contrainte, santé…), sinon « preference ». */
   category?: MemoryCategory;
   active?: boolean;
+  /** Origine (défaut « user ») : renvoyer celle d'une proposition acceptée (POST /memory/suggest). */
+  source?: MemoryFactSource;
 }
 
 export interface MemoryFactDto {
@@ -878,10 +1176,32 @@ export interface MemoryFactDto {
   text: string;
   personId: Uuid | null;
   category: MemoryCategory;
-  source: 'user' | 'voice' | 'feedback' | 'gemini' | 'system';
+  source: MemoryFactSource;
   active: boolean;
   createdAt: IsoDateTime;
   updatedAt: IsoDateTime;
+}
+
+/** GET /memory/facts : filtres facultatifs. */
+export interface MemoryFactsQuery {
+  active?: boolean;
+  personId?: Uuid;
+  category?: MemoryCategory;
+}
+
+/** Proposition de fait (POST /memory/suggest), à valider par l'utilisateur puis POST /memory/facts. */
+export interface MemoryFactSuggestion extends MemoryFactInput {
+  text: string;
+  personId: Uuid | null;
+  category: MemoryCategory;
+  source: 'gemini' | 'system';
+  /** Pourquoi ce fait est proposé (« 3 repas du mardi soir non cuisinés ces dernières semaines »). */
+  reason: string;
+}
+
+/** POST /memory/suggest/dismiss : propositions refusées, à ne plus reproposer. */
+export interface DismissMemorySuggestionsRequest {
+  texts: string[];
 }
 
 export type EventType =
@@ -918,9 +1238,10 @@ export interface EventDto {
 export interface HistoryQuery {
   from?: IsoDate;
   to?: IsoDate;
-  type?: EventType;
-  limit?: number; // défaut 50
-  before?: number; // pagination par id
+  /** Un type, ou plusieurs (tableau, envoyé séparé par des virgules). */
+  type?: EventType | EventType[];
+  limit?: number; // défaut 50, max 200
+  before?: number; // pagination par id : passer l'id du dernier événement reçu
 }
 
 export interface StatsResponse {
@@ -941,6 +1262,21 @@ export interface StatsResponse {
   spendByRayon: { rayon: RayonCode; cents: number }[];
   pantryThrownCount: number;
   pantryUsedCount: number;
+  /** Période couverte (lundi de la première semaine → dimanche de la semaine en cours). */
+  period?: { from: IsoDate; to: IsoDate; weeks: number };
+  /** Totaux de la période (mêmes définitions que `weeks`). */
+  totals?: {
+    budgetCents: number | null;
+    estimatedCents: number | null;
+    actualCents: number | null;
+    mealsPlanned: number;
+    mealsCooked: number;
+    mealsSkipped: number;
+    /** Moyenne des dépenses réelles sur les semaines renseignées. */
+    avgWeeklyActualCents: number | null;
+  };
+  /** Raisons les plus fréquentes des repas non cuisinés. */
+  skipReasons?: { reason: string; count: number }[];
 }
 
 export interface ExpenseInput {
@@ -948,7 +1284,10 @@ export interface ExpenseInput {
   amountCents: number;
   store?: string;
   note?: string | null;
+  /** Semaine de menu concernée (ramenée au lundi) ; rattachée si cette semaine existe. */
   weekStart?: IsoDate | null;
+  /** Liste de courses terminée correspondante (du foyer). */
+  listId?: Uuid | null;
 }
 
 export interface ExpenseDto {
@@ -957,8 +1296,21 @@ export interface ExpenseDto {
   amountCents: number;
   store: string;
   note: string | null;
+  /** Semaine de menu rattachée (null : comptée dans la semaine du ticket). */
   weekStart: IsoDate | null;
   createdAt: IsoDateTime;
+  listId?: Uuid | null;
+  /** Semaine dans laquelle la dépense est comptée (statistiques, budget). */
+  countedWeekStart?: IsoDate;
+  /** Prénom de l'utilisateur qui l'a saisie, si connu. */
+  createdByName?: string | null;
+}
+
+/** GET /expenses : filtres facultatifs (dates du ticket, bornes incluses). */
+export interface ExpensesQuery {
+  from?: IsoDate;
+  to?: IsoDate;
+  limit?: number; // défaut 200, max 500
 }
 
 // =============================================================================
@@ -975,20 +1327,58 @@ export interface VoiceContext {
   today?: IsoDate;
 }
 
+/** Repas visé par une action vocale (aperçu affiché sur la carte de confirmation). */
+export interface VoiceMealRef {
+  id: Uuid;
+  date: IsoDate;
+  slot: MealSlot;
+  /** Titre affiché (titre forcé, recette, ou « Restes », « Repas dehors »…). */
+  title: string;
+  emoji: string | null;
+  imageUrl: string | null;
+  course: RecipeCourse | null;
+  recipeId: Uuid | null;
+  kind: MealKind;
+  status: MealStatus;
+}
+
+/** Article dicté (courses ou manque). `product` : correspondance trouvée dans le catalogue (aperçu). */
+export interface VoiceShoppingItem {
+  label: string;
+  quantityText?: string | null;
+  packages?: number;
+  productId?: number | null;
+  product?: ProductSummary | null;
+}
+
 export type VoiceAction =
-  | { type: 'add_shopping_items'; items: { label: string; quantityText?: string | null; packages?: number; productId?: number | null }[] }
-  | { type: 'report_missing'; items: { label: string; productId?: number | null }[]; mealId?: Uuid | null }
+  | { type: 'add_shopping_items'; items: VoiceShoppingItem[] }
+  | { type: 'report_missing'; items: VoiceShoppingItem[]; mealId?: Uuid | null; meal?: VoiceMealRef | null }
   | { type: 'set_absence'; personIds: Uuid[]; personNames: string[]; startDate: IsoDate; endDate: IsoDate; slots: MealSlot[]; note?: string | null }
   | { type: 'add_recipe'; draft: RecipeDraft }
-  | { type: 'add_memory_fact'; text: string; personId?: Uuid | null; category: MemoryCategory }
+  | { type: 'add_memory_fact'; text: string; personId?: Uuid | null; category: MemoryCategory; personName?: string | null }
   | { type: 'add_pantry_items'; items: PantryItemInput[] }
-  | { type: 'skip_meal'; date: IsoDate; slot: MealSlot; mealId?: Uuid | null; reason?: string | null; action: 'postpone' | 'cancel'; targetDate?: IsoDate | null; targetSlot?: MealSlot | null }
-  | { type: 'mark_cooked'; date: IsoDate; slot: MealSlot; mealId?: Uuid | null }
-  | { type: 'swap_meal'; date: IsoDate; slot: MealSlot; mealId?: Uuid | null; mode: SwapMode; instructions?: string | null }
+  | {
+      type: 'skip_meal';
+      date: IsoDate;
+      slot: MealSlot;
+      mealId?: Uuid | null;
+      reason?: string | null;
+      action: 'postpone' | 'cancel';
+      targetDate?: IsoDate | null;
+      targetSlot?: MealSlot | null;
+      meal?: VoiceMealRef | null;
+      /** Repas déjà prévu sur le créneau cible (il sera échangé). */
+      targetMeal?: VoiceMealRef | null;
+    }
+  | { type: 'mark_cooked'; date: IsoDate; slot: MealSlot; mealId?: Uuid | null; meal?: VoiceMealRef | null }
+  | { type: 'swap_meal'; date: IsoDate; slot: MealSlot; mealId?: Uuid | null; mode: SwapMode; instructions?: string | null; meal?: VoiceMealRef | null }
   | { type: 'set_budget'; weeklyBudgetCents: number }
   | { type: 'generate_week'; weekStart: IsoDate; instructions?: string | null }
-  | { type: 'feedback'; date: IsoDate; slot: MealSlot; mealId?: Uuid | null; rating: 1 | 2 | 3 | 4; comment?: string | null }
+  | { type: 'feedback'; date: IsoDate; slot: MealSlot; mealId?: Uuid | null; rating: 1 | 2 | 3 | 4; comment?: string | null; meal?: VoiceMealRef | null }
   | { type: 'answer'; text: string };
+
+export type VoiceActionType = VoiceAction['type'];
 
 export interface VoiceInterpretRequest {
   /** Texte tapé (sinon audio multipart, champ "audio", + champ "context" JSON). */
@@ -1003,6 +1393,10 @@ export interface VoiceInterpretation {
   reply: string;
   /** Actions proposées, à confirmer par l'utilisateur avant exécution. */
   actions: VoiceAction[];
+  /** Origine : Gemini, ou analyse simplifiée du texte quand l'IA n'est pas disponible. */
+  source?: 'gemini' | 'fallback';
+  /** Date du jour retenue pour résoudre « demain », « jeudi »… */
+  today?: IsoDate;
 }
 
 export interface VoiceConfirmRequest {
@@ -1023,3 +1417,22 @@ export interface AiStatus {
   /** Résultat du dernier test de connexion (null si jamais testé). */
   lastCheck: { ok: boolean; at: IsoDateTime; message: string } | null;
 }
+
+/**
+ * Cause d'un échec Gemini, dans `error.details.reason` des réponses `503 gemini_unavailable`
+ * (absente quand l'IA n'est pas configurée). Le message français reste la référence à afficher.
+ */
+export type AiFailureReason =
+  | 'auth'
+  | 'quota'
+  | 'model_not_found'
+  | 'precondition'
+  | 'bad_request'
+  | 'server'
+  | 'network'
+  | 'timeout'
+  | 'blocked'
+  | 'recitation'
+  | 'empty'
+  | 'invalid_output'
+  | 'no_image';

@@ -1,0 +1,44 @@
+# =============================================================================
+# Kourses — sauvegarde quotidienne (oneshot, déclenchée par kourses-backup.timer).
+# Base PostgreSQL (pg_dump -Fc, rôle kourses via 127.0.0.1) + photos des recettes.
+# Lancer à la main :  sudo systemctl start kourses-backup.service
+# Journaux :          journalctl -u kourses-backup
+# =============================================================================
+[Unit]
+Description=Kourses — sauvegarde quotidienne (base + photos)
+After=postgresql.service
+Wants=postgresql.service
+
+[Service]
+Type=oneshot
+User=kourses
+Group=kourses
+EnvironmentFile=/etc/kourses/kourses.env
+Environment=KOURSES_BACKUP_DIR=/var/backups/kourses
+Environment=KOURSES_BACKUP_RETENTION_DAYS=14
+ExecStart=/usr/local/bin/kourses-backup
+TimeoutStartSec=2h
+
+# Tâche de fond : ne jamais gêner Argeneo.
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+MemoryMax=512M
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/var/backups/kourses
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0077

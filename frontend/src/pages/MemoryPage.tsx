@@ -1,4 +1,5 @@
-/** Page « Mémoire » — STUB, propriétaire : agent memory. */
+import { ComingSoon } from '@/features/soon/ComingSoon';
+
 export default function MemoryPage() {
-  return <div className="p-6"><h1 className="text-2xl font-semibold">Mémoire</h1><p>En construction…</p></div>;
+  return <ComingSoon title="Mémoire" emoji="🧠" description="Ce que Kourses retient de vos goûts et habitudes arrive très bientôt." />;
 }

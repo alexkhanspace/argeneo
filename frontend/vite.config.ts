@@ -12,27 +12,79 @@ export default defineConfig({
     VitePWA({
       registerType: 'autoUpdate',
       injectRegister: 'auto',
-      includeAssets: ['favicon.svg'],
+      includeAssets: ['favicon.svg', 'icons/apple-touch-icon.png', 'icons/favicon-32.png'],
       manifest: {
+        id: '/',
         name: 'Kourses',
         short_name: 'Kourses',
-        description: 'Menus de la semaine, liste de courses et budget pour la famille.',
+        description: 'Menus de la semaine, liste de courses chiffrée, budget et placard de la famille.',
         lang: 'fr',
+        dir: 'ltr',
         theme_color: '#E8553D',
         background_color: '#FFF8F1',
         display: 'standalone',
+        orientation: 'any',
         start_url: '/',
+        scope: '/',
+        categories: ['food', 'lifestyle', 'productivity'],
         icons: [
-          { src: '/icons/icon-192.png', sizes: '192x192', type: 'image/png' },
-          { src: '/icons/icon-512.png', sizes: '512x512', type: 'image/png' },
+          { src: '/icons/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+          { src: '/icons/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
           { src: '/icons/icon-maskable-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+        ],
+        shortcuts: [
+          { name: 'Liste de courses', short_name: 'Courses', url: '/courses', icons: [{ src: '/icons/icon-192.png', sizes: '192x192' }] },
+          { name: 'Menus de la semaine', short_name: 'Semaine', url: '/semaine', icons: [{ src: '/icons/icon-192.png', sizes: '192x192' }] },
+          { name: 'Placard et DLC', short_name: 'Placard', url: '/placard', icons: [{ src: '/icons/icon-192.png', sizes: '192x192' }] },
         ],
       },
       workbox: {
         navigateFallback: '/index.html',
         navigateFallbackDenylist: [/^\/api\//],
         globPatterns: ['**/*.{js,css,html,svg,png,woff2}'],
+        // Sous-ensembles de polices inutiles en français (gardés en ligne, pas pré-cachés).
+        globIgnores: ['**/*-vietnamese-*.woff2', '**/*-cyrillic*.woff2', '**/*-greek*.woff2'],
         maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
+        cleanupOutdatedCaches: true,
+        // Hors ligne en magasin : les dernières réponses GET utiles restent consultables 24 h.
+        // Tous les caches d'API commencent par « kourses-api » : la déconnexion les supprime (AppShell).
+        runtimeCaching: [
+          {
+            urlPattern: ({ url, sameOrigin }) =>
+              sameOrigin && /^\/api\/(?:shopping\/(?!.*\/export)|weeks(?:\/|$)|recipes(?:\/|$)|reference$|pantry(?:\/|$)|persons$|household$)/.test(url.pathname),
+            handler: 'NetworkFirst',
+            method: 'GET',
+            options: {
+              cacheName: 'kourses-api',
+              networkTimeoutSeconds: 5,
+              expiration: { maxEntries: 300, maxAgeSeconds: 24 * 60 * 60 },
+              cacheableResponse: { statuses: [200] },
+            },
+          },
+          {
+            // Session : nécessaire pour rouvrir l'app hors ligne sans être renvoyé à la connexion.
+            urlPattern: ({ url, sameOrigin }) => sameOrigin && url.pathname === '/api/auth/me',
+            handler: 'NetworkFirst',
+            method: 'GET',
+            options: {
+              cacheName: 'kourses-api-session',
+              networkTimeoutSeconds: 5,
+              expiration: { maxEntries: 1, maxAgeSeconds: 24 * 60 * 60 },
+              cacheableResponse: { statuses: [200] },
+            },
+          },
+          {
+            // Photos des recettes servies par l'API.
+            urlPattern: ({ url, sameOrigin }) => sameOrigin && url.pathname.startsWith('/api/media/'),
+            handler: 'CacheFirst',
+            method: 'GET',
+            options: {
+              cacheName: 'kourses-api-media',
+              expiration: { maxEntries: 300, maxAgeSeconds: 30 * 24 * 60 * 60 },
+              cacheableResponse: { statuses: [200] },
+            },
+          },
+        ],
       },
     }),
   ],

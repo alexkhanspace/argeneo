@@ -41,6 +41,10 @@ const UNIT_ALIASES: [RegExp, UnitCode][] = [
 /** Minuscule, sans accents, espaces normalisés. */
 export function normText(s: string): string {
   return s
+    .replace(/œ/g, 'oe')
+    .replace(/Œ/g, 'Oe')
+    .replace(/æ/g, 'ae')
+    .replace(/Æ/g, 'Ae')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()

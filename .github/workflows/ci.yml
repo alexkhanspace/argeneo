@@ -1,0 +1,113 @@
+name: CI
+
+# Vérifications : branches de travail, pull requests, et appelé par « Déploiement »
+# avant chaque mise en production (main n'est donc pas listé ici, pour ne pas
+# exécuter deux fois les mêmes vérifications).
+on:
+  push:
+    branches-ignore: [main, kourses]
+  pull_request:
+  workflow_dispatch: {}
+  workflow_call: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend (typecheck, tests, build, sauvegarde restaurable)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      TEST_DATABASE_ADMIN_URL: postgres://postgres:postgres@localhost:5432/postgres
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Dépendances
+        run: npm ci --no-audit --no-fund
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Tests (vitest + PostgreSQL)
+        run: npx vitest run
+
+      - name: Build (esbuild)
+        run: node build.mjs
+
+      - name: Sauvegarde restaurable (migrations, pg_dump, pg_restore comme en production)
+        working-directory: .
+        env:
+          PGHOST: localhost
+          PGUSER: postgres
+          PGPASSWORD: postgres
+        run: |
+          command -v pg_dump >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q postgresql-client; }
+          pg_dump --version
+          bash deploy/tests/backup-restore-test.sh
+
+  frontend:
+    name: Frontend (typecheck + build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Dépendances
+        run: npm ci --no-audit --no-fund
+
+      - name: Build (tsc --noEmit + vite build)
+        run: npm run build
+
+  deploy-scripts:
+    name: Scripts de déploiement (shellcheck, vhost nginx)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: bash -n et shellcheck
+        run: |
+          files=(deploy/*.sh deploy/bin/kourses-cli deploy/backup/*.sh deploy/tests/*.sh)
+          for f in "${files[@]}"; do bash -n "$f"; done
+          shellcheck --version | head -n 2
+          shellcheck -x "${files[@]}"
+
+      - name: Vhost nginx (rendu + nginx -t avec la configuration d'Argeneo)
+        run: |
+          command -v nginx >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q nginx-core; }
+          bash deploy/tests/nginx-render-test.sh

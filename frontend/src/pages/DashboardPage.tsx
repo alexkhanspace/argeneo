@@ -1,4 +1,5 @@
-/** Page « Accueil » — STUB, propriétaire : agent dashboard. */
+import { ComingSoon } from '@/features/soon/ComingSoon';
+
 export default function DashboardPage() {
-  return <div className="p-6"><h1 className="text-2xl font-semibold">Accueil</h1><p>En construction…</p></div>;
+  return <ComingSoon title="Bienvenue dans Kourses" emoji="🧺" description="Le tableau de bord du jour (repas de ce soir, budget, produits à consommer vite) est en cours de mise en ligne. Commencez par vos recettes : le pack de 16 classiques s'ajoute en un clic." />;
 }

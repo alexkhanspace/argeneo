@@ -88,6 +88,8 @@ describe('divers', () => {
     expect(ingredientKey('Riz')).toBe('riz');
     expect(ingredientKey('Noix')).toBe('noix');
     expect(ingredientKey('Poireaux')).toBe('poireau');
+    expect(ingredientKey('Œufs')).toBe('oeuf');
+    expect(ingredientKey('bœuf haché')).toBe('boeuf hache');
   });
   it('defaultGramsPerPiece', () => {
     expect(defaultGramsPerPiece('oignon')).toBe(100);

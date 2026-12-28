@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# =============================================================================
+# kourses-cli — CLI d'exploitation de Kourses sur le serveur.
+# =============================================================================
+# Installé en /usr/local/bin/kourses-cli par provision.sh. Charge
+# /etc/kourses/kourses.env et exécute « node dist/cli.js » en tant qu'utilisateur
+# kourses (mêmes variables que le service kourses-backend).
+#
+#   sudo kourses-cli                                      # liste des commandes
+#   sudo kourses-cli migrate                              # applique les migrations
+#   sudo kourses-cli import-catalog drive  ~/belfort_drive_d01.csv
+#   sudo kourses-cli import-catalog magasin /tmp/belfort_magasin.csv
+#
+# Les fichiers passés en argument (chemin existant contenant « / » ou une
+# extension) sont copiés dans un dossier temporaire privé lisible par kourses :
+# un CSV déposé dans /home/rocky peut donc être importé directement.
+# =============================================================================
+set -euo pipefail
+
+readonly ENV_FILE="/etc/kourses/kourses.env"
+readonly BACKEND_DIR="/opt/kourses/backend"
+readonly RELEASE_ENV="${BACKEND_DIR}/release.env"
+readonly APP_USER="kourses"
+readonly NODE_BIN="/usr/bin/node"
+
+die() { printf 'kourses-cli : %s\n' "$*" >&2; exit 1; }
+
+if [[ ${EUID} -ne 0 ]]; then
+  exec sudo -- "$0" "$@"
+fi
+
+[[ -r "${ENV_FILE}" ]] || die "${ENV_FILE} introuvable : lancez d'abord deploy/provision.sh."
+[[ -f "${BACKEND_DIR}/dist/cli.js" ]] || die "Kourses n'est pas déployé (${BACKEND_DIR}/dist/cli.js absent)."
+[[ -x "${NODE_BIN}" ]] || die "${NODE_BIN} introuvable."
+id -u "${APP_USER}" >/dev/null 2>&1 || die "Utilisateur ${APP_USER} absent."
+
+# Environnement propre : uniquement les variables du service (comme systemd).
+env_args=("PATH=/usr/local/bin:/usr/bin:/bin" "HOME=/var/lib/kourses" "LANG=C.UTF-8" "NODE_ENV=production")
+re_kv='^([A-Za-z_][A-Za-z0-9_]*)=(.*)$'
+re_dq='^"(.*)"$'
+re_sq="^'(.*)'$"
+load_env_file() {
+  local line key val
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    [[ "${line}" =~ ^[[:space:]]*(#|$) ]] && continue
+    [[ "${line}" =~ ${re_kv} ]] || continue
+    key="${BASH_REMATCH[1]}"
+    val="${BASH_REMATCH[2]}"
+    if [[ "${val}" =~ ${re_dq} || "${val}" =~ ${re_sq} ]]; then val="${BASH_REMATCH[1]}"; fi
+    env_args+=("${key}=${val}")
+  done < "$1"
+}
+# Même ordre que kourses-backend.service : la dernière affectation l'emporte.
+load_env_file "${ENV_FILE}"
+if [[ -f "${RELEASE_ENV}" ]]; then load_env_file "${RELEASE_ENV}"; fi
+
+work="$(mktemp -d /var/tmp/kourses-cli.XXXXXX)"
+# shellcheck disable=SC2317  # appelée par le trap EXIT
+cleanup() { rm -rf -- "${work}"; }
+trap cleanup EXIT
+chown "${APP_USER}:${APP_USER}" "${work}"
+chmod 0700 "${work}"
+
+args=()
+n=0
+for a in "$@"; do
+  if [[ -f "${a}" && ( "${a}" == */* || "${a}" == *.* ) ]]; then
+    n=$((n + 1))
+    dest="${work}/${n}-$(basename -- "${a}")"
+    cp -- "${a}" "${dest}"
+    chown "${APP_USER}:${APP_USER}" "${dest}"
+    chmod 0600 "${dest}"
+    args+=("${dest}")
+  else
+    args+=("${a}")
+  fi
+done
+
+cd "${BACKEND_DIR}"
+status=0
+if command -v setpriv >/dev/null; then
+  setpriv --reuid="${APP_USER}" --regid="${APP_USER}" --init-groups -- \
+    env -i "${env_args[@]}" "${NODE_BIN}" --enable-source-maps dist/cli.js ${args[@]+"${args[@]}"} || status=$?
+else
+  runuser -u "${APP_USER}" -- \
+    env -i "${env_args[@]}" "${NODE_BIN}" --enable-source-maps dist/cli.js ${args[@]+"${args[@]}"} || status=$?
+fi
+exit "${status}"

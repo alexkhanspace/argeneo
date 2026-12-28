@@ -1,4 +1,5 @@
-/** Page « Placard » — STUB, propriétaire : agent pantry. */
+import { ComingSoon } from '@/features/soon/ComingSoon';
+
 export default function PantryPage() {
-  return <div className="p-6"><h1 className="text-2xl font-semibold">Placard</h1><p>En construction…</p></div>;
+  return <ComingSoon title="Placard" emoji="🧊" description="Le placard avec les dates limites (saisie à la voix) est en cours de mise en ligne." />;
 }

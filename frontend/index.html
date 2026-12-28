@@ -1,15 +1,38 @@
 <!doctype html>
-<html lang="fr">
+<html lang="fr" data-theme="light">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#E8553D" />
-    <meta name="description" content="Kourses — menus de la semaine, liste de courses et budget." />
-    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
-    <title>Kourses</title>
+    <title>Kourses — menus, courses et budget de la famille</title>
+    <meta name="description" content="Kourses : les menus de la semaine, la liste de courses chiffrée aux prix Leclerc, le budget et le placard de la famille." />
+    <meta name="application-name" content="Kourses" />
+    <meta name="theme-color" content="#FFF8F1" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#17120F" media="(prefers-color-scheme: dark)" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="format-detection" content="telephone=no" />
+    <meta name="robots" content="noindex, nofollow" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Kourses" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+    <script>
+      // Thème appliqué avant le premier rendu (pas de flash) — voir src/lib/theme.ts.
+      (function () {
+        var pref = 'system';
+        try {
+          pref = localStorage.getItem('kourses-theme') || 'system';
+        } catch (e) {}
+        var dark = pref === 'dark' || (pref !== 'light' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+        document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+      })();
+    </script>
   </head>
   <body>
+    <noscript>Kourses a besoin de JavaScript pour fonctionner.</noscript>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

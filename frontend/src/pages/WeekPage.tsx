@@ -1,4 +1,5 @@
-/** Page « Semaine » — STUB, propriétaire : agent weeks. */
+import { ComingSoon } from '@/features/soon/ComingSoon';
+
 export default function WeekPage() {
-  return <div className="p-6"><h1 className="text-2xl font-semibold">Semaine</h1><p>En construction…</p></div>;
+  return <ComingSoon title="La semaine" emoji="📅" description="Le planning de la semaine généré par Gemini (repas cuisinés ou non, absences, avis) est en cours de mise en ligne." />;
 }
