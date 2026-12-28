@@ -238,7 +238,7 @@ node_major() { node_major_of "${NODE_BIN}"; }
 # Trouve le binaire Node le plus récent installé (>= NODE_MIN_MAJOR) ; vide sinon.
 find_node_binary() {
   local c best="" best_major=0 major
-  local -a candidates=(/usr/bin/node /usr/bin/node-[0-9]* /usr/local/bin/node)
+  local -a candidates=(/usr/bin/node /usr/bin/node-[0-9]* /usr/local/bin/node "${NODE_RUNTIME_DIR}"/node-v*/bin/node)
   if command -v node >/dev/null 2>&1; then candidates+=("$(command -v node)"); fi
   while IFS= read -r c; do candidates+=("${c}"); done < <(rpm -qa 'nodejs*' 2>/dev/null | xargs -r rpm -ql 2>/dev/null | grep -E '/bin/node(-[0-9]+)?$' || true)
   for c in "${candidates[@]}"; do
@@ -248,6 +248,52 @@ find_node_binary() {
   done
   (( best_major >= NODE_MIN_MAJOR )) && printf '%s\n' "${best}"
   return 0
+}
+
+# Node officiel autonome (nodejs.org), utilisé si aucun Node système ne fonctionne —
+# ex. Rocky 10.1 : le paquet nodejs d'AppStream exige un c-ares plus récent que celui
+# de BaseOS (« undefined symbol: ares_query_dnsrec »). On n'installe ni ne met à jour
+# AUCUNE bibliothèque système (rien qui puisse toucher Argeneo) : Node est décompressé
+# dans /opt/kourses-runtime, après vérification de sa somme SHA-256 officielle.
+readonly NODE_DIST_VERSION="${KOURSES_NODE_VERSION:-22.24.0}"
+readonly NODE_RUNTIME_DIR="/opt/kourses-runtime"
+
+install_node_tarball() {
+  local arch file base dir tmp
+  case "$(uname -m)" in
+    x86_64) arch="x64" ;;
+    aarch64) arch="arm64" ;;
+    *) die "Architecture $(uname -m) non prise en charge pour Node officiel." ;;
+  esac
+  [[ "${NODE_DIST_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "KOURSES_NODE_VERSION invalide : ${NODE_DIST_VERSION}"
+  file="node-v${NODE_DIST_VERSION}-linux-${arch}.tar.xz"
+  base="https://nodejs.org/dist/v${NODE_DIST_VERSION}"
+  dir="${NODE_RUNTIME_DIR}/node-v${NODE_DIST_VERSION}-linux-${arch}"
+  if [[ ! -x "${dir}/bin/node" ]]; then
+    info "Installation de Node ${NODE_DIST_VERSION} officiel dans ${NODE_RUNTIME_DIR}…"
+    tmp="$(mktemp -d)"
+    if ! curl -fsSL --retry 3 --connect-timeout 20 -o "${tmp}/${file}" "${base}/${file}" \
+      || ! curl -fsSL --retry 3 --connect-timeout 20 -o "${tmp}/SHASUMS256.txt" "${base}/SHASUMS256.txt"; then
+      rm -rf -- "${tmp}"
+      die "Téléchargement de Node depuis nodejs.org impossible."
+    fi
+    if ! ( cd "${tmp}" && grep -E "  ${file//./\\.}\$" SHASUMS256.txt | sha256sum -c --status - ); then
+      rm -rf -- "${tmp}"
+      die "Somme SHA-256 de ${file} invalide : installation annulée."
+    fi
+    install -d -m 0755 "${NODE_RUNTIME_DIR}"
+    tar -xJf "${tmp}/${file}" -C "${NODE_RUNTIME_DIR}" --no-same-owner
+    rm -rf -- "${tmp}"
+  fi
+  # SELinux : exécutables de Node étiquetés bin_t (comme /usr/bin) pour systemd.
+  if selinux_enabled && command -v semanage >/dev/null 2>&1; then
+    semanage fcontext -a -t bin_t "${NODE_RUNTIME_DIR}/[^/]+/bin(/.*)?" 2>/dev/null \
+      || semanage fcontext -m -t bin_t "${NODE_RUNTIME_DIR}/[^/]+/bin(/.*)?" 2>/dev/null || true
+  fi
+  relabel "${NODE_RUNTIME_DIR}"
+  (( $(node_major_of "${dir}/bin/node") >= NODE_MIN_MAJOR )) || die "Node officiel installé mais inutilisable (${dir}/bin/node)."
+  ln -sfn "${dir}/bin/node" "${NODE_BIN}"
+  info "Lien ${NODE_BIN} -> ${dir}/bin/node."
 }
 
 # (Re)pointe NODE_BIN vers le binaire Node trouvé.
@@ -265,7 +311,7 @@ link_node_binary() {
 step_packages() {
   log "Paquets système"
   local missing=() cmd pkg pair
-  local -a wanted=("rsync:rsync" "tar:tar" "gzip:gzip" "openssl:openssl" "flock:util-linux" "setpriv:util-linux")
+  local -a wanted=("rsync:rsync" "tar:tar" "gzip:gzip" "xz:xz" "curl:curl" "openssl:openssl" "flock:util-linux" "setpriv:util-linux")
   if selinux_enabled; then wanted+=("semanage:policycoreutils-python-utils" "restorecon:policycoreutils"); fi
   for pair in "${wanted[@]}"; do
     cmd="${pair%%:*}"; pkg="${pair#*:}"
@@ -295,7 +341,9 @@ step_packages() {
   local major
   major="$(node_major)"
   if (( major < NODE_MIN_MAJOR )); then
-    warn "Binaires Node trouvés : $(ls -1 /usr/bin/node* 2>/dev/null | tr '\n' ' ')$(rpm -ql nodejs 2>/dev/null | grep -E '/bin/' | tr '\n' ' ')"
+    warn "Aucun Node système utilisable : repli sur le Node officiel autonome."
+    install_node_tarball
+    major="$(node_major)"
   fi
   (( major >= NODE_MIN_MAJOR )) \
     || die "Node.js >= ${NODE_MIN_MAJOR} requis dans ${NODE_BIN} (trouvé : $("${NODE_BIN}" --version 2>/dev/null || echo 'aucun'))."
