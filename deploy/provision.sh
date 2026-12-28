@@ -222,8 +222,16 @@ step_swap() {
 
 # Version majeure d'un binaire Node (0 si absent ou inutilisable).
 node_major_of() {
-  local bin="$1"
-  if [[ -n "${bin}" && -x "${bin}" ]]; then "${bin}" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0; else echo 0; fi
+  local bin="$1" out=""
+  if [[ -z "${bin}" || ! -x "${bin}" ]]; then echo 0; return 0; fi
+  # « --version » n'exécute pas de JavaScript : le plus robuste pour lire la version.
+  out="$("${bin}" --version 2>&1 < /dev/null)" || true
+  if [[ "${out}" =~ ^v([0-9]+)\. ]]; then
+    echo "${BASH_REMATCH[1]}"
+  else
+    printf '    %s --version a échoué : %s\n' "${bin}" "${out:0:300}" >&2
+    echo 0
+  fi
 }
 node_major() { node_major_of "${NODE_BIN}"; }
 
