@@ -297,8 +297,13 @@ function submit(qc: QueryClient, opId: string): Promise<SyncOutcome> {
   return p;
 }
 
+/**
+ * Ajout en file encore modifiable (jamais envoyé) : on peut y replier les modifications suivantes.
+ * Un ajout déjà tenté (peut-être enregistré par le serveur, réponse perdue) est rejoué tel quel avec
+ * son clientOpId : les modifications suivantes deviennent des opérations distinctes.
+ */
 function pendingAddFor(tempId: string): AddOp | undefined {
-  return ops.find((o): o is AddOp => o.kind === 'add' && o.tempId === tempId && o.opId !== inflightId);
+  return ops.find((o): o is AddOp => o.kind === 'add' && o.tempId === tempId && o.opId !== inflightId && !o.attempted);
 }
 
 export interface AddInput {
@@ -465,7 +470,13 @@ interface FlushEffects {
 
 async function send(qc: QueryClient, op: PendingOp, effects: FlushEffects): Promise<SyncOutcome> {
   if (op.kind === 'add') {
-    const item = await api.post<ShoppingItemDto>(`/shopping/lists/${op.listId}/items`, op.body);
+    // Identifiant d'opération : un renvoi (réponse perdue, rejeu au lancement suivant) n'ajoute rien
+    // de plus et renvoie l'article ajouté la première fois (SHOP-2).
+    if (!op.attempted) {
+      op.attempted = true;
+      persistQueue();
+    }
+    const item = await api.post<ShoppingItemDto>(`/shopping/lists/${op.listId}/items`, { ...op.body, clientOpId: op.opId });
     replaceId(op.tempId, item.id);
     rememberResolved(op.tempId, item.id);
     updateLists(
@@ -602,6 +613,13 @@ export async function settle(timeoutMs = 8_000): Promise<void> {
 export function pendingCount(): number {
   loadQueue();
   return ops.length;
+}
+
+/** Des modifications de cet article attendent-elles le réseau ? */
+export function hasPendingForItem(itemId: string): boolean {
+  loadQueue();
+  const id = resolveItemId(itemId);
+  return ops.some((o) => (o.kind === 'add' ? o.tempId === id : o.itemId === id));
 }
 
 /** Des modifications de cette liste attendent-elles le réseau ? */

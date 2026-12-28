@@ -9,7 +9,8 @@ import { buildHouseholdContext, contextToPrompt } from '../../services/gemini/co
 import { parseRecipeDraft } from '../recipes/draft';
 import { isCompatible, normName } from '../recipes/ingredients';
 import { formatMinutesFr, joinFr } from './attendance';
-import { eligible, keysMatch, scoreRecipe, type ExpiringItem, type PlannerRecipe } from './heuristic';
+import { offerPromptLine, promptOffers } from '../catalog/deals';
+import { effectiveCostPerServing, eligible, keysMatch, scoreRecipe, type ExpiringItem, type PlannerRecipe } from './heuristic';
 import { loadPlanningData, plannerSlotFor, presentOf, type PlanningData } from './planner';
 import { buildSwapPrompt, mealLabelFr, shortDayFr, SWAP_SYSTEM, swapResponseSchema, type SwapIdea } from './prompts';
 import { buildWeek, loadMealRow, loadWeekRow, slotOrderKey } from './service';
@@ -19,7 +20,8 @@ import { getHouseholdRow } from '../household/service';
  * POST /meals/:id/swap — 2 à 3 propositions pour changer un plat :
  *   - recettes du foyer compatibles avec les présents (allergies, régimes), adaptées au
  *     créneau, absentes du reste de la semaine, classées selon le mode :
- *       other (score du planificateur), cheaper (coût par portion), faster (temps total),
+ *       other (score du planificateur), cheaper (coût par portion, promotions de la semaine
+ *       déduites), faster (temps total),
  *       healthier (kcal, légumes, poisson…), use_expiring (produits du placard à DLC proche) ;
  *   - + 1 idée nouvelle de Gemini (brouillon, non enregistré) si l'IA est configurée.
  * Pour appliquer une recette existante : PATCH /meals/:id { recipeId } ; pour une idée :
@@ -67,16 +69,21 @@ function otherReason(c: Candidate, today: string): string {
   return `${text.charAt(0).toLocaleUpperCase('fr-FR')}${text.slice(1)}.`;
 }
 
-function reasonFor(mode: SwapMode, c: Candidate, current: RecipeSummary | null, today: string): string {
+function reasonFor(mode: SwapMode, c: Candidate, current: RecipeSummary | null, today: string, currentPlanner: PlannerRecipe | null = null): string {
   const s = c.summary;
   switch (mode) {
-    case 'cheaper':
-      if (s.costPerServingCents != null) {
-        return current?.costPerServingCents != null
-          ? `${formatEurosFr(s.costPerServingCents)} la portion au lieu de ${formatEurosFr(current.costPerServingCents)}.`
-          : `${formatEurosFr(s.costPerServingCents)} la portion.`;
+    case 'cheaper': {
+      const eff = effectiveCostPerServing(c.r);
+      if (eff != null) {
+        const save = c.r.promoSavingsPerServingCents ?? 0;
+        const promo = save > 0 && c.r.promoItems?.length ? `, grâce aux promos (${joinFr(c.r.promoItems.slice(0, 3).map((x) => x.toLocaleLowerCase('fr-FR')))})` : save > 0 ? ', grâce aux promos' : '';
+        const cur = currentPlanner ? effectiveCostPerServing(currentPlanner) : (current?.costPerServingCents ?? null);
+        return cur != null
+          ? `${formatEurosFr(eff)} la portion au lieu de ${formatEurosFr(cur)}${promo}.`
+          : `${formatEurosFr(eff)} la portion${promo}.`;
       }
       return otherReason(c, today);
+    }
     case 'faster':
       if (s.totalMinutes != null) {
         return current?.totalMinutes != null
@@ -105,15 +112,26 @@ function reasonFor(mode: SwapMode, c: Candidate, current: RecipeSummary | null, 
 }
 
 /** Classe les candidats selon le mode ; ceux qui ne répondent pas au mode sont relégués après. */
-export function rankCandidates(mode: SwapMode, cands: Candidate[], current: RecipeSummary | null): { matching: Candidate[]; others: Candidate[] } {
+export function rankCandidates(
+  mode: SwapMode,
+  cands: Candidate[],
+  current: RecipeSummary | null,
+  currentPlanner: PlannerRecipe | null = null,
+): { matching: Candidate[]; others: Candidate[] } {
   const byBase = [...cands].sort((a, b) => b.base - a.base || a.r.title.localeCompare(b.r.title, 'fr'));
   let matching: Candidate[];
   switch (mode) {
-    case 'cheaper':
+    case 'cheaper': {
+      // Coût par portion promotions de la semaine déduites (recette actuelle comprise).
+      const cur = currentPlanner ? effectiveCostPerServing(currentPlanner) : (current?.costPerServingCents ?? null);
       matching = byBase
-        .filter((c) => c.r.costPerServingCents != null && (current?.costPerServingCents == null || c.r.costPerServingCents < current.costPerServingCents))
-        .sort((a, b) => (a.r.costPerServingCents as number) - (b.r.costPerServingCents as number) || b.base - a.base);
+        .filter((c) => {
+          const eff = effectiveCostPerServing(c.r);
+          return eff != null && (cur == null || eff < cur);
+        })
+        .sort((a, b) => (effectiveCostPerServing(a.r) as number) - (effectiveCostPerServing(b.r) as number) || b.base - a.base);
       break;
+    }
     case 'faster':
       matching = byBase
         .filter((c) => c.r.totalMinutes != null && (current?.totalMinutes == null || c.r.totalMinutes < current.totalMinutes))
@@ -176,8 +194,9 @@ export async function proposeSwaps(
     const expiring = data.expiring.filter((e) => (e.expiryDate == null || row.date <= e.expiryDate) && r.ingredientKeys.some((k) => keysMatch(k, e.key)));
     (usedElsewhere.has(r.id) ? reused : cands).push({ r, summary, base: d.score, expiring });
   }
-  const { matching, others } = rankCandidates(body.mode, cands, current);
-  const fallback = rankCandidates(body.mode, reused, current);
+  const currentPlanner = row.recipe_id ? (data.plannerById.get(row.recipe_id) ?? null) : null;
+  const { matching, others } = rankCandidates(body.mode, cands, current, currentPlanner);
+  const fallback = rankCandidates(body.mode, reused, current, currentPlanner);
 
   // Idée Gemini (facultative, jamais bloquante).
   const gemini = opts.gemini ?? getGemini();
@@ -205,6 +224,7 @@ export async function proposeSwaps(
           instructions: body.instructions || null,
           expiring: data.expiring.map((e) => ({ label: e.label, expiryDate: e.expiryDate })),
           knownTitles,
+          promos: body.mode === 'cheaper' ? promptOffers(data.promo, 20, ex).map((o) => offerPromptLine(o)) : [],
         }),
         schema: swapResponseSchema,
         temperature: 0.9,
@@ -234,7 +254,7 @@ export async function proposeSwaps(
   }
   const proposals: SwapProposal[] = picked.map((c) => {
     const isMatching = matching.includes(c) || fallback.matching.includes(c);
-    const reason = reasonFor(isMatching ? body.mode : 'other', c, current, today);
+    const reason = reasonFor(isMatching ? body.mode : 'other', c, current, today, currentPlanner);
     const already = elsewhere.get(c.r.id);
     return {
       recipe: c.summary,

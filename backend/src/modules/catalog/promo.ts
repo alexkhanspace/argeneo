@@ -345,3 +345,55 @@ export function effectivePrice(priceCents: number | null, promo: ProductPromo | 
   }
   return priceCents;
 }
+
+// -----------------------------------------------------------------------------
+// Bons plans : prix habituel et prix payé d'un conditionnement en promotion
+// -----------------------------------------------------------------------------
+
+/** Prix d'un conditionnement en promotion active : prix habituel, prix payé (net du ticket), remise effective. */
+export interface PromoPrices {
+  regularCents: number;
+  dealCents: number;
+  /** Remise effective en % (1 décimale). */
+  pct: number;
+}
+
+/**
+ * Prix habituel et prix payé d'un produit dont la promotion est active (null sinon, ou sans remise
+ * chiffrable : mise en avant, type inconnu) :
+ *   - price_cut : prix en rayon (déjà baissé) / prix habituel (`regularPriceCents`, sinon déduit de la remise) ;
+ *   - instant_discount : prix remisé en caisse (`effectivePriceCents`, dès `minQuantity` articles) ;
+ *   - loyalty : prix en rayon moins le montant crédité sur la carte (`ticketCents`, sinon `discountPct`).
+ */
+export function promoPrices(p: { priceCents: number | null; promo?: ProductPromo | null }): PromoPrices | null {
+  const promo = p.promo;
+  const shelf = p.priceCents;
+  if (!promo?.active || shelf == null || shelf <= 0) return null;
+  let regular = Math.max(shelf, promo.regularPriceCents ?? 0);
+  let deal: number | null = null;
+  switch (promo.kind) {
+    case 'price_cut':
+      deal = shelf;
+      if (regular <= shelf && promo.discountPct != null && promo.discountPct > 0 && promo.discountPct < 90) {
+        regular = Math.round(shelf / (1 - promo.discountPct / 100));
+      }
+      break;
+    case 'instant_discount':
+      deal =
+        promo.effectivePriceCents != null && promo.effectivePriceCents < shelf
+          ? promo.effectivePriceCents
+          : promo.discountPct != null && promo.discountPct > 0 && promo.discountPct < 90
+            ? Math.round(regular * (1 - promo.discountPct / 100))
+            : null;
+      break;
+    case 'loyalty': {
+      const ticket = promo.ticketCents ?? (promo.discountPct != null && promo.discountPct > 0 && promo.discountPct < 90 ? Math.round((shelf * promo.discountPct) / 100) : null);
+      deal = ticket != null && ticket > 0 ? shelf - ticket : null;
+      break;
+    }
+    default:
+      deal = null;
+  }
+  if (deal == null || deal <= 0 || deal >= regular) return null;
+  return { regularCents: regular, dealCents: deal, pct: round1((1 - deal / regular) * 100) };
+}

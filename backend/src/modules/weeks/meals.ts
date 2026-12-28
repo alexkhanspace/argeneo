@@ -168,14 +168,16 @@ export async function patchMeal(db: Db, householdId: Uuid, mealId: Uuid, body: U
     if (body.guests !== undefined) guests = body.guests;
     if (body.servingsOverride !== undefined) servingsOverride = body.servingsOverride;
 
-    // Replanifier un repas « non cuisiné » le remet à venir.
-    const reopen = contentChanged && row.status === 'skipped';
+    // Replanifier : changer le contenu d'un repas « non cuisiné » le remet à venir ; `status: 'planned'`
+    // rouvre explicitement un repas cuisiné ou non cuisiné (« Replanifier ce repas »).
+    const reopen = (contentChanged && row.status === 'skipped') || (body.status === 'planned' && row.status !== 'planned');
     await tx.exec(
       `UPDATE meals SET kind = $3, recipe_id = $4, title_override = $5, note = $6, locked = $7, leftovers_of_meal_id = $8,
               guests = $9, servings_override = $10,
               status = CASE WHEN $11::boolean THEN 'planned' ELSE status END,
               skipped_reason = CASE WHEN $11::boolean THEN NULL ELSE skipped_reason END,
               skipped_action = CASE WHEN $11::boolean THEN NULL ELSE skipped_action END,
+              cooked_at = CASE WHEN $11::boolean THEN NULL ELSE cooked_at END,
               updated_at = now()
         WHERE id = $1 AND household_id = $2`,
       [mealId, householdId, next.kind, next.recipe_id, next.title_override, next.note, next.locked, next.leftovers_of_meal_id, guests, servingsOverride, reopen],

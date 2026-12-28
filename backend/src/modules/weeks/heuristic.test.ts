@@ -261,3 +261,66 @@ describe('outils', () => {
     expect(scoreRecipe(recipe('a', { isFavorite: true }), s, state).score).toBeGreaterThan(scoreRecipe(recipe('b'), s, state).score);
   });
 });
+
+describe('heuristique — promotions et mode économies', () => {
+  // Quatre plats de protéines différentes (variété égale) : deux chers et appréciés, deux économes.
+  const pool = () => [
+    recipe('boeuf', { title: 'Bœuf bourguignon', costPerServingCents: 450, frequency: 'often', isFavorite: true, dietFlags: ['boeuf', 'viande'] }),
+    recipe('saumon', { title: 'Saumon grillé', costPerServingCents: 420, frequency: 'often', dietFlags: ['poisson'], allergens: ['poissons'] }),
+    recipe('lentilles', { title: 'Curry de lentilles', costPerServingCents: 110 }),
+    recipe('quiche', {
+      title: 'Quiche lorraine',
+      costPerServingCents: 220,
+      dietFlags: ['porc', 'viande'],
+      promoSavingsPerServingCents: 80,
+      promoItems: ['Lardons fumés', 'Crème fraîche'],
+    }),
+  ];
+  const two = [slot('a', '2027-01-04', 'dinner'), slot('b', '2027-01-05', 'dinner')];
+  const effective = (ids: (string | null)[], recipes: PlannerRecipe[]) =>
+    ids.reduce((s, id) => {
+      const r = recipes.find((x) => x.id === id);
+      return s + (r ? (r.costPerServingCents ?? 0) - (r.promoSavingsPerServingCents ?? 0) : 0);
+    }, 0);
+
+  it('mode économies : recettes moins chères et en promotion, à variété égale', () => {
+    const recipes = pool();
+    const normal = planWeekHeuristic({ today: '2027-01-01', recipes, slots: two });
+    const eco = planWeekHeuristic({ today: '2027-01-01', recipes, slots: two, economy: true });
+    const normalIds = normal.assignments.map((a) => a.recipeId);
+    const ecoIds = eco.assignments.map((a) => a.recipeId);
+    expect(normalIds).toEqual(['boeuf', 'saumon']);
+    expect([...ecoIds].sort()).toEqual(['lentilles', 'quiche']);
+    expect(effective(ecoIds, recipes)).toBeLessThan(effective(normalIds, recipes));
+    expect(eco.stats.promoRecipes).toBe(1);
+    expect(eco.stats.promoSavingsCents).toBe(160); // 0,80 € × 2 portions
+    expect(normal.stats.promoRecipes).toBe(0);
+    expect(eco.notes).toMatch(/^Mode économies\u00a0: 2 repas planifiés/);
+    const quiche = eco.assignments.find((a) => a.recipeId === 'quiche');
+    expect(quiche?.note).toBe('En promotion cette semaine\u00a0: lardons fumés, crème fraîche (−1,60\u00a0€).');
+    // Variété conservée : pas deux fois la même recette, protéines différentes.
+    expect(new Set(ecoIds).size).toBe(2);
+  });
+
+  it('déterministe, et allergies toujours exclues en mode économies', () => {
+    const recipes = pool();
+    const input = { today: '2027-01-01', recipes, slots: two, economy: true } as const;
+    expect(planWeekHeuristic(input)).toEqual(planWeekHeuristic({ ...input, recipes: [...recipes].reverse() }));
+    const allergic = [slot('a', '2027-01-04', 'dinner', { exclusions: { allergens: ['poissons'], flags: ['porc'] } })];
+    const res = planWeekHeuristic({ today: '2027-01-01', recipes, slots: allergic, economy: true });
+    expect(res.assignments[0].recipeId).toBe('lentilles');
+  });
+
+  it('hors mode économies : léger bonus pour une recette en promotion', () => {
+    const base = recipe('x', { title: 'Plat X' });
+    const promo = recipe('y', { title: 'Plat Y', promoSavingsPerServingCents: 30 });
+    const st = { neighbours: [], proteinCount: new Map(), targetPerServingCents: null, expiring: [], lastUse: () => null };
+    const s = slot('a', '2027-01-04', 'dinner');
+    const diff = scoreRecipe(promo, s, st).score - scoreRecipe(base, s, st).score;
+    expect(diff).toBeCloseTo(0.6, 5);
+    // Plafonné : jamais plus que le bonus d'une recette favorite.
+    const big = recipe('z', { title: 'Plat Z', promoSavingsPerServingCents: 500 });
+    expect(scoreRecipe(big, s, st).score - scoreRecipe(base, s, st).score).toBeLessThan(2);
+    expect(planWeekHeuristic({ today: '2027-01-01', recipes: [base, promo], slots: [s] }).assignments[0].recipeId).toBe('y');
+  });
+});

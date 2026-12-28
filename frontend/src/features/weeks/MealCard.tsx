@@ -8,6 +8,7 @@ import { formatEuros, formatNumber, NBSP, slotLabel } from '@/lib/format';
 import { slotEmoji, slotTone } from '@/lib/visual';
 import { MealVisual } from './MealVisual';
 import { isPastDay, isToPlan, KIND_META, mealMinutes, mealSlotHeading, mealTitle, ratingMeta, type PersonLite } from './meta';
+import { mealPromoText, noteWithoutPromo, useMealPromo } from './promo';
 
 export interface MealCardProps {
   meal: MealDto;
@@ -31,8 +32,9 @@ export function presentPersons(meal: MealDto, persons: PersonLite[]): PersonLite
   return persons.filter((p) => ids.has(p.id));
 }
 
-/** Pastilles d'état d'un repas (verrou, cuisiné, non cuisiné, restes, avertissements, avis). */
+/** Pastilles d'état d'un repas (verrou, cuisiné, non cuisiné, restes, avertissements, promo, avis). */
 function MealBadges({ meal, size = 'sm', max = 4 }: { meal: MealDto; size?: 'sm' | 'xs'; max?: number }) {
+  const promo = useMealPromo(meal);
   const items: ReactNode[] = [];
   const cls = size === 'xs' ? 'h-5 px-1.5 text-[11px] [&_svg]:size-3' : undefined;
   if (meal.status === 'cooked')
@@ -76,6 +78,15 @@ function MealBadges({ meal, size = 'sm', max = 4 }: { meal: MealDto; size?: 'sm'
         </span>
       </Badge>,
     );
+  if (promo) {
+    const text = mealPromoText(promo);
+    items.push(
+      <Badge key="promo" tone="tomato" icon="🏷️" className={cls} title={text}>
+        <span aria-hidden="true">Promo</span>
+        <span className="sr-only">{text}</span>
+      </Badge>,
+    );
+  }
   if (meal.recipe && meal.recipe.origin === 'gemini' && meal.recipe.timesCooked === 0 && meal.status === 'planned' && meal.kind === 'recipe')
     items.push(
       <Badge key="new" tone="blueberry" icon="✨" className={cls}>
@@ -96,7 +107,11 @@ function MealBadges({ meal, size = 'sm', max = 4 }: { meal: MealDto; size?: 'sm'
   return <div className={cn('flex min-w-0 items-center gap-1', size === 'xs' ? 'flex-nowrap overflow-hidden' : 'flex-wrap')}>{items.slice(0, max)}</div>;
 }
 
-function MealNote({ note }: { note: string }) {
+/** Note du repas (la phrase « En promotion cette semaine… » est remplacée par la pastille 🏷️). */
+function MealNote({ meal }: { meal: MealDto }) {
+  const promo = useMealPromo(meal);
+  const note = promo ? noteWithoutPromo(meal.note) : meal.note;
+  if (!note) return null;
   return (
     <p className="line-clamp-1 text-xs text-ink-soft italic" title={note}>
       <span aria-hidden="true" className="not-italic">
@@ -238,7 +253,7 @@ export function MealRow({ meal, persons, today, onOpen, onToggleCooked, cookPend
         ) : (
           <>
             <MealMeta meal={meal} persons={persons} />
-            {meal.note && <MealNote note={meal.note} />}
+            {meal.note && <MealNote meal={meal} />}
           </>
         )}
       </div>
@@ -283,7 +298,7 @@ export function MealFeature({ meal, persons, today, onOpen, onToggleCooked, cook
       <div className="flex flex-col gap-2 px-4 pt-3 pb-3.5">
         <MealMeta meal={meal} persons={persons} />
         <MealBadges meal={meal} />
-        {meal.note && <MealNote note={meal.note} />}
+        {meal.note && <MealNote meal={meal} />}
       </div>
     </article>
   );
@@ -304,6 +319,7 @@ export function MealTile({ meal, persons, today, onOpen, onToggleCooked, cookPen
   const quickCook = !!onToggleCooked && canQuickCook(meal, today);
   const minutes = mealMinutes(meal);
   const present = presentPersons(meal, persons);
+  const promo = useMealPromo(meal);
   return (
     <article
       draggable={draggable}
@@ -335,6 +351,13 @@ export function MealTile({ meal, persons, today, onOpen, onToggleCooked, cookPen
           <span className="absolute top-1.5 left-1.5 inline-flex size-7 items-center justify-center rounded-full bg-surface/95 text-aubergine-ink shadow-soft" title="Verrouillé">
             <Lock className="size-3.5" aria-hidden="true" />
             <span className="sr-only">Verrouillé</span>
+          </span>
+        )}
+        {promo && (
+          <span className="absolute right-1.5 bottom-1.5 inline-flex h-6 items-center gap-0.5 rounded-full bg-surface/95 px-1.5 text-[11px] font-bold text-tomato-ink shadow-soft backdrop-blur" title={mealPromoText(promo)}>
+            <span aria-hidden="true">🏷️</span>
+            <span aria-hidden="true">Promo</span>
+            <span className="sr-only">{mealPromoText(promo)}</span>
           </span>
         )}
         {meal.warnings.length > 0 && meal.status === 'planned' && (

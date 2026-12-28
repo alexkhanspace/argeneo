@@ -14,11 +14,13 @@ export interface RecipeFiltersBarProps {
   activeCount: number;
   /** Toutes les recettes (compteurs par type de plat). */
   all: RecipeSummary[] | undefined;
+  /** Recettes qui profitent des promotions de la semaine (puce « En promo cette semaine » si > 0). */
+  promoCount?: number;
   className?: string;
 }
 
 /** Recherche, tri et puces de filtres de la page Recettes. */
-export function RecipeFiltersBar({ filters, search, onSearch, onChange, onReset, activeCount, all, className }: RecipeFiltersBarProps) {
+export function RecipeFiltersBar({ filters, search, onSearch, onChange, onReset, activeCount, all, promoCount = 0, className }: RecipeFiltersBarProps) {
   const counts = new Map<RecipeCourse, number>();
   for (const r of all ?? []) counts.set(r.course, (counts.get(r.course) ?? 0) + 1);
   const courses = COURSE_OPTIONS.filter((c) => counts.has(c.code) || filters.course === c.code);
@@ -52,6 +54,19 @@ export function RecipeFiltersBar({ filters, search, onSearch, onChange, onReset,
         />
       </div>
       <div className="no-scrollbar -mx-4 flex gap-2 overflow-x-auto px-4 pb-1 sm:mx-0 sm:flex-wrap sm:overflow-visible sm:px-0" role="group" aria-label="Filtres">
+        {(promoCount > 0 || filters.promo) && (
+          <Chip
+            size="sm"
+            icon="🏷️"
+            tone="tomato"
+            count={promoCount || undefined}
+            selected={filters.promo}
+            onClick={() => onChange({ promo: !filters.promo })}
+            title="Recettes qui coûtent moins cher cette semaine grâce aux promotions Leclerc"
+          >
+            En promo cette semaine
+          </Chip>
+        )}
         <Chip size="sm" icon="⚡" tone="basil" selected={filters.fast} onClick={() => onChange({ fast: !filters.fast })} title={`Préparation et cuisson en ${FAST_MINUTES}\u00A0minutes au plus`}>
           Rapide
         </Chip>

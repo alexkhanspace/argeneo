@@ -15,10 +15,12 @@ export interface RecipeFilters {
   origin: RecipeOrigin | null;
   course: RecipeCourse | null;
   sort: RecipeSort | null;
+  /** « En promo cette semaine » : recettes qui profitent des promotions (filtre local, GET /api/deals). */
+  promo: boolean;
 }
 
 /**
- * Filtres de la page Recettes, gardés dans l'URL (?q=…&rapide=1&favoris=1&origine=family&type=dessert&tri=cost)
+ * Filtres de la page Recettes, gardés dans l'URL (?q=…&rapide=1&favoris=1&origine=family&type=dessert&tri=cost&promo=1)
  * pour qu'un retour arrière ou un lien partagé retrouve la même vue.
  */
 export function useRecipeFilters() {
@@ -34,6 +36,7 @@ export function useRecipeFilters() {
       origin: origin && ORIGINS.has(origin) ? (origin as RecipeOrigin) : null,
       course: course && COURSES.has(course) ? (course as RecipeCourse) : null,
       sort: sort && SORTS.has(sort) ? (sort as RecipeSort) : null,
+      promo: params.get('promo') === '1',
     };
   }, [params]);
 
@@ -49,6 +52,7 @@ export function useRecipeFilters() {
           if ('origin' in patch) set('origine', patch.origin ?? null);
           if ('course' in patch) set('type', patch.course ?? null);
           if ('sort' in patch) set('tri', patch.sort ?? null);
+          if ('promo' in patch) set('promo', patch.promo ? '1' : null);
           return next;
         },
         { replace: true },
@@ -84,11 +88,12 @@ export function useRecipeFilters() {
     [filters],
   );
 
-  const activeCount = (filters.q ? 1 : 0) + (filters.fast ? 1 : 0) + (filters.favorite ? 1 : 0) + (filters.origin ? 1 : 0) + (filters.course ? 1 : 0);
+  const activeCount =
+    (filters.q ? 1 : 0) + (filters.fast ? 1 : 0) + (filters.favorite ? 1 : 0) + (filters.origin ? 1 : 0) + (filters.course ? 1 : 0) + (filters.promo ? 1 : 0);
 
   const reset = useCallback(() => {
     setSearch('');
-    update({ q: '', fast: false, favorite: false, origin: null, course: null });
+    update({ q: '', fast: false, favorite: false, origin: null, course: null, promo: false });
   }, [update]);
 
   return { filters, update, query, search, setSearch, activeCount, reset };

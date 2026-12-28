@@ -3,8 +3,8 @@ import type { MealDto } from '@shared/api-types';
 import { RecipeImage } from '@/components/recipes/RecipeImage';
 import { FoodVisual } from '@/components/ui';
 import { cn } from '@/lib/cn';
-import { slotEmoji } from '@/lib/visual';
-import { isToPlan, KIND_META, mealRecipe } from './meta';
+import { foodEmojiFor, slotEmoji } from '@/lib/visual';
+import { isCustomDish, isToPlan, KIND_META, mealRecipe } from './meta';
 
 export interface MealVisualProps {
   meal: MealDto;
@@ -17,7 +17,8 @@ export interface MealVisualProps {
 
 /**
  * Illustration d'un repas : photo de la recette (ou repli dégradé + emoji), plat d'origine
- * pour les restes, visuels dédiés pour « dehors », « libre » et « à planifier ».
+ * pour les restes, plat saisi à la main (emoji d'après son titre), visuels dédiés pour « dehors »,
+ * « libre » et « à planifier ».
  * La taille vient de `className` (ex. « size-20 rounded-2xl », « aspect-[4/3] w-full »).
  */
 export function MealVisual({ meal, className, compact, flat }: MealVisualProps) {
@@ -36,6 +37,14 @@ export function MealVisual({ meal, className, compact, flat }: MealVisualProps) 
   }
   const recipe = mealRecipe(meal);
   if (meal.kind === 'recipe' && recipe) return <RecipeImage recipe={recipe} className={className} />;
+  if (isCustomDish(meal)) {
+    const title = meal.titleOverride ?? '';
+    return (
+      <div className={cn('relative overflow-hidden', className)}>
+        <FoodVisual seed={title} emoji={foodEmojiFor(title)} size="fill" decorations={!compact} className="absolute inset-0" />
+      </div>
+    );
+  }
   if (meal.kind === 'leftovers') {
     return (
       <div className={cn('relative overflow-hidden', className)}>

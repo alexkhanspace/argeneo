@@ -236,6 +236,7 @@ export const SuggestRecipesSchema = z
   .object({
     count: z.number().int().min(1, 'au moins 1 idée').max(6, '6 idées au maximum').optional(),
     instructions: z.string().trim().max(1000, 'consignes\u00a0: 1000 caractères au maximum').optional(),
+    usePromos: z.boolean({ invalid_type_error: 'usePromos\u00a0: vrai ou faux attendu' }).optional(),
   })
   .strict();
 

@@ -10,6 +10,10 @@
  * - validation (`opts.validate`) : 1 réessai en signalant l'erreur au modèle ;
  * - 429/500/502/503/504 et erreurs réseau : 2 réessais avec attente (1 s puis 3 s) ;
  * - délai maximal par AbortController (60 s en texte, 120 s en image) ;
+ * - échéance globale par appel texte/JSON (`deadlineMs`, défaut 90 s) couvrant réessais, correction de
+ *   la sortie et replis de schéma : chaque requête est bornée au temps restant, aucun réessai n'est
+ *   tenté s'il ne reste plus assez de temps (échec `timeout`) — l'appelant peut se replier avant le
+ *   délai de nginx (120 s) ;
  * - toute erreur finale devient une HttpError 503 `gemini_unavailable` avec un message
  *   français utile et `details.reason` (voir GeminiFailureReason), et un log serveur détaillé
  *   (la clé API n'est jamais journalisée).
@@ -409,6 +413,19 @@ export interface RestGeminiOptions {
   maxRetryAfterMs?: number;
   /** Attente injectable (tests). */
   sleep?: (ms: number) => Promise<void>;
+  /** Échéance globale par défaut d'un appel texte/JSON (défaut 90 s, réessais compris). */
+  defaultDeadlineMs?: number;
+  /** Horloge injectable (tests). */
+  now?: () => number;
+}
+
+/** Échéance globale par défaut d'un appel texte/JSON (le délai de nginx vers l'API est de 120 s). */
+export const DEFAULT_DEADLINE_MS = 90_000;
+/** En deçà de ce temps restant (1 s, ou 10 % d'une échéance courte), on ne tente plus de nouvelle requête. */
+const MIN_ATTEMPT_MS = 1_000;
+
+function minAttemptMs(call: { deadlineMs?: number }): number {
+  return Math.min(MIN_ATTEMPT_MS, (call.deadlineMs ?? 0) / 10);
 }
 
 type SchemaMode = 'json' | 'openapi' | 'none';
@@ -418,6 +435,9 @@ interface CallInfo {
   label: string;
   model: string;
   timeoutMs: number;
+  /** Échéance globale (horodatage ms), absente = pas d'échéance (images). */
+  deadlineAt?: number;
+  deadlineMs?: number;
 }
 
 const CHECK_PROMPT = 'Réponds uniquement OK';
@@ -478,6 +498,8 @@ export class RestGeminiClient implements GeminiClient {
   private readonly retryDelays: readonly number[];
   private readonly maxRetryAfterMs: number;
   private readonly sleep: (ms: number) => Promise<void>;
+  private readonly defaultDeadlineMs: number;
+  private readonly now: () => number;
 
   /** Mode de schéma mémorisé par modèle (champ non reconnu par l'API). */
   private readonly modelSchemaMode = new Map<string, SchemaMode>();
@@ -502,6 +524,14 @@ export class RestGeminiClient implements GeminiClient {
     this.retryDelays = opts.retryDelaysMs ?? [1000, 3000];
     this.maxRetryAfterMs = opts.maxRetryAfterMs ?? 10_000;
     this.sleep = opts.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.defaultDeadlineMs = opts.defaultDeadlineMs ?? DEFAULT_DEADLINE_MS;
+    this.now = opts.now ?? (() => Date.now());
+  }
+
+  /** Échéance d'un appel texte/JSON. */
+  private deadline(deadlineMs: number | undefined): Pick<CallInfo, 'deadlineAt' | 'deadlineMs'> {
+    const ms = deadlineMs != null && deadlineMs > 0 ? deadlineMs : this.defaultDeadlineMs;
+    return { deadlineAt: this.now() + ms, deadlineMs: ms };
   }
 
   // --- API publique ---------------------------------------------------------------
@@ -511,6 +541,7 @@ export class RestGeminiClient implements GeminiClient {
       label: opts.label,
       model: this.resolveModel(opts.model ?? this.model),
       timeoutMs: opts.timeoutMs ?? this.textTimeoutMs,
+      ...this.deadline(opts.deadlineMs),
     };
     try {
       const parts = this.requireParts(opts.parts);
@@ -554,6 +585,7 @@ export class RestGeminiClient implements GeminiClient {
       label: opts.label,
       model: this.resolveModel(opts.model ?? this.model),
       timeoutMs: opts.timeoutMs ?? this.textTimeoutMs,
+      ...this.deadline(opts.deadlineMs),
     };
     try {
       const body: ApiRequest = {
@@ -742,6 +774,8 @@ export class RestGeminiClient implements GeminiClient {
         // Quota épuisé pour longtemps (RetryInfo de plusieurs dizaines de secondes) : inutile d'attendre.
         if (retryAfter !== undefined && retryAfter > this.maxRetryAfterMs) throw err;
         const delay = Math.max(this.retryDelays[attempt], retryAfter ?? 0);
+        // Échéance de l'appel : pas de nouvel essai qui la dépasserait.
+        if (call.deadlineAt !== undefined && this.now() + delay + minAttemptMs(call) > call.deadlineAt) throw err;
         this.log.warn(
           {
             label: call.label,
@@ -760,17 +794,21 @@ export class RestGeminiClient implements GeminiClient {
   }
 
   private async postOnce(call: CallInfo, body: ApiRequest): Promise<ApiResponse> {
+    const remaining = call.deadlineAt === undefined ? Number.POSITIVE_INFINITY : call.deadlineAt - this.now();
+    if (remaining <= minAttemptMs(call)) throw new GeminiApiError('timeout', `Échéance de l'appel dépassée (${call.deadlineMs} ms)`);
     const url = this.endpoint(call.model);
     const authHeaders = await this.authHeaders();
     const controller = new AbortController();
     let timedOut = false;
+    const byDeadline = remaining < call.timeoutMs;
+    const limit = Math.max(1, Math.min(call.timeoutMs, remaining));
     const timer = setTimeout(() => {
       timedOut = true;
       controller.abort();
-    }, call.timeoutMs);
+    }, limit);
     const failure = (err: unknown): GeminiApiError =>
       timedOut
-        ? new GeminiApiError('timeout', `Délai dépassé (${call.timeoutMs} ms)`)
+        ? new GeminiApiError('timeout', byDeadline ? `Échéance de l'appel dépassée (${call.deadlineMs} ms)` : `Délai dépassé (${call.timeoutMs} ms)`)
         : new GeminiApiError('network', `Erreur réseau : ${err instanceof Error ? `${err.name} ${err.message}${causeOf(err)}` : String(err)}`);
     try {
       let res: Response;

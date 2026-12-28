@@ -14,7 +14,11 @@ import { dislikeHits } from './attendance';
  *   fréquence (souvent > parfois > rarement) + favori + note moyenne
  *   + ancienneté depuis la dernière fois − pénalité si cuisinée il y a moins de 10 jours
  *   + adéquation au temps du jour + adéquation au coût (budget restant / portions restantes)
- *   + bonus pour les ingrédients du placard à consommer vite − répétitions (protéine, style).
+ *   + bonus pour les ingrédients du placard à consommer vite − répétitions (protéine, style)
+ *   + léger bonus pour les recettes dont des ingrédients sont en promotion cette semaine.
+ * Mode économies (`economy`) : le coût par portion (promotions déduites) pèse fortement, par
+ * rapport au coût médian des recettes, et le bonus promotion devient proportionnel à l'économie ;
+ * variété, allergies, régimes et temps restent pris en compte.
  * Exclusions dures : allergies et régimes des présents, recette déjà au menu de la
  * semaine, type de plat inadapté au créneau. Égalités départagées par titre puis id.
  * Si le foyer prévoit des restes, le midi du lendemain d'un dîner copieux devient
@@ -39,6 +43,10 @@ export interface PlannerRecipe {
   /** Clés d'ingrédients (hors produits de base) : placard, variété. */
   ingredientKeys: string[];
   kcalPerServing?: number | null;
+  /** Économie par portion grâce aux promotions de la semaine (centimes), 0 ou absent sinon. */
+  promoSavingsPerServingCents?: number | null;
+  /** Ingrédients en promotion (noms), pour les explications. */
+  promoItems?: string[];
 }
 
 export interface PlannerSlot {
@@ -88,6 +96,8 @@ export interface HeuristicInput {
   plannedLeftovers?: boolean;
   /** Recettes à ne pas proposer (ex. recette actuelle d'un repas à changer). */
   excludeRecipeIds?: Uuid[];
+  /** Mode économies : coût par portion bas et promotions fortement favorisés. */
+  economy?: boolean;
   /**
    * Régénération : graine de variation (0 = aucune) et recette actuelle de chaque repas.
    * La même recette au même repas est pénalisée et une petite variation déterministe départage
@@ -127,7 +137,17 @@ export interface HeuristicAssignment {
 export interface HeuristicResult {
   assignments: HeuristicAssignment[];
   notes: string;
-  stats: { filled: number; leftovers: number; unfilled: number; free: number; expiringUsed: number; estimatedCostCents: number | null };
+  stats: {
+    filled: number;
+    leftovers: number;
+    unfilled: number;
+    free: number;
+    expiringUsed: number;
+    estimatedCostCents: number | null;
+    /** Recettes retenues qui profitent des promotions, et économie totale (centimes). */
+    promoRecipes: number;
+    promoSavingsCents: number;
+  };
 }
 
 export const WEIGHTS = {
@@ -155,6 +175,17 @@ export const WEIGHTS = {
   dislike: 2,
   /** Par présent qui adore un ingrédient du plat (plafonné à 2 personnes). */
   like: 0.75,
+  /** Bonus promotion hors mode économies : 1 point par `promoLightPer` centimes économisés par portion, plafonné. */
+  promoLightPer: 50,
+  promoLightMax: 0.75,
+  /** Mode économies : 1 point par `promoEconomyPer` centimes économisés par portion, plafonné. */
+  promoEconomyPer: 20,
+  promoEconomyMax: 4,
+  /** Mode économies : × (1 − coût effectif / coût de référence), borné à ± economyCostMax. */
+  economyCost: 6,
+  economyCostMax: 5,
+  /** Mode économies : coût inconnu. */
+  economyUnknownCost: 1,
 } as const;
 
 export const MAX_LEFTOVERS_PER_WEEK = 3;
@@ -201,6 +232,8 @@ interface ScoreState {
   /** Articles du placard encore disponibles. */
   expiring: ExpiringItem[];
   lastUse: (recipeId: Uuid) => IsoDate | null;
+  /** Mode économies : coût par portion de référence (médiane des recettes, promotions déduites). */
+  economy?: { referenceCostCents: number } | null;
 }
 
 export interface ScoreDetail {
@@ -241,6 +274,22 @@ export function scoreRecipe(r: PlannerRecipe, s: PlannerSlot, st: ScoreState): S
     else score -= Math.min(WEIGHTS.costOverMax, (r.costPerServingCents / st.targetPerServingCents - 1) * 3);
   }
 
+  // Promotions de la semaine (léger bonus, fort en mode économies) et coût effectif
+  const promoSave = Math.max(0, r.promoSavingsPerServingCents ?? 0);
+  if (promoSave > 0) {
+    score += st.economy
+      ? Math.min(WEIGHTS.promoEconomyMax, promoSave / WEIGHTS.promoEconomyPer)
+      : Math.min(WEIGHTS.promoLightMax, promoSave / WEIGHTS.promoLightPer);
+  }
+  if (st.economy) {
+    const eff = effectiveCostPerServing(r);
+    if (eff == null) score -= WEIGHTS.economyUnknownCost;
+    else if (st.economy.referenceCostCents > 0) {
+      const x = (1 - eff / st.economy.referenceCostCents) * WEIGHTS.economyCost;
+      score += Math.max(-WEIGHTS.economyCostMax, Math.min(WEIGHTS.economyCostMax, x));
+    }
+  }
+
   // Placard : produits à consommer avant la date du repas
   const used = st.expiring.filter((e) => (e.expiryDate == null || s.date <= e.expiryDate) && r.ingredientKeys.some((k) => keysMatch(k, e.key)));
   score += Math.min(2, used.length) * WEIGHTS.expiring;
@@ -265,6 +314,23 @@ export function scoreRecipe(r: PlannerRecipe, s: PlannerSlot, st: ScoreState): S
   for (const p of prot) score -= (st.proteinCount.get(p) ?? 0) * WEIGHTS.proteinRepeat;
 
   return { score: Math.round(score * 1000) / 1000, expiringUsed: used };
+}
+
+/** Coût par portion promotions déduites (centimes), null si inconnu. */
+export function effectiveCostPerServing(r: Pick<PlannerRecipe, 'costPerServingCents' | 'promoSavingsPerServingCents'>): number | null {
+  if (r.costPerServingCents == null) return null;
+  return Math.max(0, r.costPerServingCents - Math.max(0, r.promoSavingsPerServingCents ?? 0));
+}
+
+/** Coût de référence du mode économies : médiane des coûts effectifs connus (déterministe). */
+export function economyReferenceCost(recipes: readonly PlannerRecipe[]): number | null {
+  const costs = recipes
+    .map(effectiveCostPerServing)
+    .filter((c): c is number => c != null && c > 0)
+    .sort((a, b) => a - b);
+  if (!costs.length) return null;
+  const mid = Math.floor(costs.length / 2);
+  return costs.length % 2 ? costs[mid] : Math.round((costs[mid - 1] + costs[mid]) / 2);
 }
 
 /** Correspondance de clés d'ingrédients : égalité, ou tous les mots de l'une dans l'autre. */
@@ -328,6 +394,10 @@ export function planWeekHeuristic(input: HeuristicInput): HeuristicResult {
   let costKnown = false;
   let unfilled = 0;
   let free = 0;
+  let promoSavings = 0;
+  const promoRecipeIds = new Set<Uuid>();
+  const economyRef = input.economy ? economyReferenceCost(recipes.filter((r) => !exclude.has(r.id) && ['main', 'soup', 'salad'].includes(r.course))) : null;
+  const economy = input.economy ? { referenceCostCents: economyRef ?? 0 } : null;
   const hasBreakfastRecipes = recipes.some((r) => suitsSlot(r, 'breakfast') && !exclude.has(r.id));
 
   const neighboursOf = (date: IsoDate, slot: MealSlot): PlannerRecipe[] => {
@@ -379,7 +449,7 @@ export function planWeekHeuristic(input: HeuristicInput): HeuristicResult {
     }
 
     const target = budgetLeft != null && servingsLeft > 0 ? Math.max(1, budgetLeft) / servingsLeft : null;
-    const state: ScoreState = { neighbours: neighboursOf(s.date, s.slot), proteinCount, targetPerServingCents: target, expiring, lastUse };
+    const state: ScoreState = { neighbours: neighboursOf(s.date, s.slot), proteinCount, targetPerServingCents: target, expiring, lastUse, economy };
     let best: { r: PlannerRecipe; d: ScoreDetail } | null = null;
     for (const r of recipes) {
       if (used.has(r.id) || exclude.has(r.id) || !eligible(r, s)) continue;
@@ -421,6 +491,14 @@ export function planWeekHeuristic(input: HeuristicInput): HeuristicResult {
     if (s.rushed && r.totalMinutes != null && s.maxMinutes != null && r.totalMinutes <= s.maxMinutes) {
       noteParts.push(`Plat rapide${NBSP}: le ${dayLabel(s.date)} ${SLOT_LABELS_FR[s.slot]}, le repas est souvent sauté.`);
     }
+    const save = Math.max(0, r.promoSavingsPerServingCents ?? 0) * servings;
+    if (save >= 1) {
+      promoSavings += save;
+      promoRecipeIds.add(r.id);
+      if (r.promoItems?.length) {
+        noteParts.push(`En promotion cette semaine${NBSP}: ${r.promoItems.slice(0, 3).map((x) => x.toLocaleLowerCase('fr-FR')).join(', ')} (−${formatEurosFr(save)}).`);
+      }
+    }
     assignments.push({
       mealId: s.mealId,
       kind: 'recipe',
@@ -448,6 +526,8 @@ export function planWeekHeuristic(input: HeuristicInput): HeuristicResult {
     free,
     expiringUsed: expiringUsedIds.size,
     estimatedCostCents: costKnown ? Math.round(costTotal) : null,
+    promoRecipes: promoRecipeIds.size,
+    promoSavingsCents: Math.round(promoSavings),
   };
   return { assignments, notes: heuristicNotes(stats, input, recipes.length), stats };
 }
@@ -463,7 +543,9 @@ export function heuristicNotes(stats: HeuristicResult['stats'], input: Heuristic
     return `Aucune recette enregistrée${NBSP}: ajoutez vos recettes (ou le pack de démarrage) pour que le menu se remplisse automatiquement.`;
   }
   parts.push(
-    `${plural(stats.filled, 'repas planifié', 'repas planifiés')} parmi vos ${plural(recipeCount, 'recette', 'recettes')}${NBSP}: priorité aux plats souvent faits, favoris et bien notés, en évitant ceux cuisinés ces 10 derniers jours et sans répéter une recette dans la semaine.`,
+    input.economy
+      ? `Mode économies${NBSP}: ${plural(stats.filled, 'repas planifié', 'repas planifiés')} parmi vos ${plural(recipeCount, 'recette', 'recettes')}, en privilégiant les plats les moins chers par portion et ceux qui profitent des promotions de la semaine, sans répéter une recette ni oublier vos préférences.`
+      : `${plural(stats.filled, 'repas planifié', 'repas planifiés')} parmi vos ${plural(recipeCount, 'recette', 'recettes')}${NBSP}: priorité aux plats souvent faits, favoris et bien notés, en évitant ceux cuisinés ces 10 derniers jours et sans répéter une recette dans la semaine.`,
   );
   if (input.slots.some((s) => s.maxMinutes != null)) parts.push('Les plats longs sont réservés aux jours où vous avez le temps.');
   if (input.slots.some((s) => s.rushed)) {

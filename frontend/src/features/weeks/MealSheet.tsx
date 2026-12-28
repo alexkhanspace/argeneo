@@ -14,7 +14,8 @@ import { slotEmoji, slotTone } from '@/lib/visual';
 import { FeedbackPanel } from './FeedbackPanel';
 import { MealKindPicker, MealSettings } from './MealSettings';
 import { MealVisual } from './MealVisual';
-import { capitalize, isToPlan, KIND_META, mealMinutes, mealRecipe, mealTitle, servingsText, type PersonLite } from './meta';
+import { capitalize, isCustomDish, isToPlan, KIND_META, mealMinutes, mealRecipe, mealTitle, servingsText, type PersonLite } from './meta';
+import { noteWithoutPromo, useMealPromo } from './promo';
 import { SwapPanel } from './SwapPanel';
 
 export interface MealSheetProps {
@@ -64,6 +65,10 @@ function MealSheetBody({ meal, persons, onClose, onMove, onSkip }: MealSheetProp
   const absent = active.filter((p) => !presentIds.has(p.id));
   const feedbackPersons = [...present, ...absent];
   const dayText = capitalize(relativeDayFr(meal.date, today));
+  const promo = useMealPromo(meal);
+  const note = promo ? noteWithoutPromo(meal.note) : meal.note;
+  // Repas annulé (ou marqué non cuisiné sans report) qui avait un plat : il peut être rouvert tel quel.
+  const canReplan = meal.status === 'skipped' && meal.skippedAction !== 'postponed' && (!!meal.recipe || isCustomDish(meal));
 
   const toggleCooked = (value: boolean) =>
     cooked.mutate(
@@ -84,14 +89,16 @@ function MealSheetBody({ meal, persons, onClose, onMove, onSkip }: MealSheetProp
       },
     );
 
+  // « Replanifier ce repas » : `status: 'planned'` rouvre explicitement le repas (recette conservée).
+  // Pas de mise à jour optimiste : l'écran et le message ne changent qu'une fois le serveur d'accord.
   const replan = () =>
-    meal.recipe &&
     update.mutate(
-      { id: meal.id, patch: { recipeId: meal.recipe.id }, optimistic: { status: 'planned', skippedAction: null, skippedReason: null } },
+      { id: meal.id, patch: { status: 'planned' } },
       {
-        // Le serveur ne rouvre un repas « non cuisiné » que si son contenu change : on se fie au statut
-        // renvoyé, pas à la mise à jour optimiste, pour annoncer le résultat.
-        onSuccess: (saved) => (saved.status === 'skipped' ? toast.error('Le repas n’a pas pu être replanifié : il reste marqué comme non cuisiné.') : toast.success('Repas replanifié.')),
+        onSuccess: (saved) =>
+          saved.status === 'planned'
+            ? toast.success(`« ${mealTitle(saved)} » est de nouveau au menu ${dayText.toLowerCase()}.`)
+            : toast.error('Le repas n’a pas pu être replanifié : il reste marqué comme non cuisiné.'),
         onError: (err) => toast.error(errorMessage(err)),
       },
     );
@@ -208,10 +215,27 @@ function MealSheetBody({ meal, persons, onClose, onMove, onSkip }: MealSheetProp
         </ul>
       )}
 
-      {meal.note && (
+      {promo && (
+        <div className="flex items-start gap-3 rounded-2xl bg-tomato-soft p-3.5 text-tomato-ink">
+          <span className="inline-flex size-9 shrink-0 items-center justify-center rounded-full bg-surface text-lg shadow-soft" aria-hidden="true">
+            🏷️
+          </span>
+          <div className="min-w-0 flex-1 text-[14px] leading-snug">
+            <div className="font-bold">En promo cette semaine{NBSP}: environ −{formatEuros(promo.savingsCents)} sur ce repas</div>
+            <div className="opacity-90">
+              {promo.items
+                .slice(0, 3)
+                .map((i) => `${i.name} (−${Math.round(i.discountPct)}${NBSP}%${i.endsOn ? ` jusqu’au ${formatDateFr(i.endsOn, 'short')}` : ''})`)
+                .join(', ')}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {note && (
         <p className="rounded-2xl bg-saffron-soft p-3.5 text-[14px] text-saffron-ink">
           <span aria-hidden="true">📝 </span>
-          {meal.note}
+          {note}
         </p>
       )}
 
@@ -237,7 +261,7 @@ function MealSheetBody({ meal, persons, onClose, onMove, onSkip }: MealSheetProp
             Annuler « cuisiné »
           </Button>
         )}
-        {meal.status === 'skipped' && meal.skippedAction !== 'postponed' && meal.recipe && (
+        {canReplan && (
           <Button variant="outline" leftIcon={<RefreshCw />} onClick={replan} loading={update.isPending} className="col-span-2">
             Replanifier ce repas
           </Button>

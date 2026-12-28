@@ -1,12 +1,16 @@
+import { useMemo, useRef } from 'react';
 import { MotionConfig, motion } from 'motion/react';
-import { RefreshCw } from 'lucide-react';
+import { RefreshCw, Sparkles } from 'lucide-react';
 import { errorMessage } from '@/api/client';
+import { useDeals } from '@/api/queries/deals';
 import { useRecipes } from '@/api/queries/recipes';
 import { RecipeBookPdfButton } from '@/components/pdf/PdfButtons';
 import { RecipeCard } from '@/components/recipes/RecipeCard';
 import { Button, Card, EmptyState, SkeletonCard } from '@/components/ui';
 import { cn } from '@/lib/cn';
 import { NBSP, plural } from '@/lib/format';
+import { DealRecipeFooter, DealsSection } from '@/features/deals/DealsSection';
+import { dealRecipeIndex } from '@/features/deals/format';
 import { AddRecipeMenu, useAddRecipeFlows } from '@/features/recipes/AddRecipeFlows';
 import { RecipeFiltersBar } from '@/features/recipes/RecipeFiltersBar';
 import { RecipesEmpty } from '@/features/recipes/RecipesEmpty';
@@ -21,11 +25,24 @@ export default function RecipesPage() {
   const all = useRecipes({});
   const list = useRecipes(query);
   const flows = useAddRecipeFlows();
+  const deals = useDeals();
+  const dealIndex = useMemo(() => dealRecipeIndex(deals.data), [deals.data]);
+  const listRef = useRef<HTMLDivElement>(null);
 
   const allRecipes = all.data;
-  const recipes = list.data ?? [];
   const isEmptyBook = all.isSuccess && all.data.length === 0;
-  const loading = list.isPending || all.isPending;
+  // « En promo cette semaine » : filtre local sur les bons plans ; meilleure économie d'abord sans tri choisi.
+  const recipes = useMemo(() => {
+    const rows = list.data ?? [];
+    if (!filters.promo) return rows;
+    const kept = rows.filter((r) => dealIndex.has(r.id));
+    return filters.sort ? kept : [...kept].sort((a, b) => (dealIndex.get(b.id)?.savingsCents ?? 0) - (dealIndex.get(a.id)?.savingsCents ?? 0));
+  }, [list.data, filters.promo, filters.sort, dealIndex]);
+  const loading = list.isPending || all.isPending || (filters.promo && deals.isPending);
+  const showPromoRecipes = () => {
+    update({ promo: true });
+    window.setTimeout(() => listRef.current?.scrollIntoView({ behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' }), 60);
+  };
 
   const actions = (
     <>
@@ -73,6 +90,9 @@ export default function RecipesPage() {
         <RecipesEmpty onAction={flows.start} busy={flows.starterPending} />
       ) : (
         <>
+          <DealsSection variant="recipes" onIdeas={() => flows.start('promoIdeas')} onShowPromoRecipes={showPromoRecipes} promoFilterActive={filters.promo} className="mb-6" />
+
+          <div ref={listRef} className="scroll-mt-4" />
           <RecipeFiltersBar
             filters={filters}
             search={search}
@@ -81,6 +101,7 @@ export default function RecipesPage() {
             onReset={reset}
             activeCount={activeCount}
             all={allRecipes}
+            promoCount={dealIndex.size}
             className="mb-5"
           />
 
@@ -100,6 +121,26 @@ export default function RecipesPage() {
                 action={
                   <Button variant="outline" leftIcon={<RefreshCw />} onClick={() => void list.refetch()}>
                     Réessayer
+                  </Button>
+                }
+              />
+            </Card>
+          ) : recipes.length === 0 && filters.promo && activeCount === 1 ? (
+            <Card variant="soft" className="mt-2">
+              <EmptyState
+                size="sm"
+                emoji="🏷️"
+                stickers={['🧺', '🪙']}
+                title="Aucune recette en promo cette semaine"
+                description="Vos produits habituels restent moins chers que les promotions Leclerc de la semaine. L’assistant peut imaginer des recettes avec les produits en promo."
+                action={
+                  <Button tone="aubergine" leftIcon={<Sparkles />} onClick={() => flows.start('promoIdeas')}>
+                    Idées avec les promos
+                  </Button>
+                }
+                secondaryAction={
+                  <Button variant="ghost" onClick={() => update({ promo: false })}>
+                    Voir toutes les recettes
                   </Button>
                 }
               />
@@ -127,20 +168,27 @@ export default function RecipesPage() {
           ) : (
             <>
               <p className={cn('mb-3 text-[13px] font-semibold text-ink-soft transition-opacity', list.isPlaceholderData && 'opacity-50')} aria-live="polite">
-                {activeCount > 0 ? `${recipes.length}${NBSP}${plural(recipes.length, 'recette trouvée', 'recettes trouvées')}` : `${recipes.length}${NBSP}${plural(recipes.length, 'recette')}`}
+                {filters.promo && activeCount === 1
+                  ? `${recipes.length}${NBSP}${plural(recipes.length, 'recette profite', 'recettes profitent')} des promos cette semaine`
+                  : activeCount > 0
+                    ? `${recipes.length}${NBSP}${plural(recipes.length, 'recette trouvée', 'recettes trouvées')}`
+                    : `${recipes.length}${NBSP}${plural(recipes.length, 'recette')}`}
               </p>
               <ul className={cn(GRID, 'transition-opacity duration-200', list.isPlaceholderData && 'opacity-60')}>
-                {recipes.map((r, i) => (
-                  <motion.li
-                    key={r.id}
-                    initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={{ duration: 0.22, delay: Math.min(i, 10) * 0.035, ease: [0.22, 1, 0.36, 1] }}
-                    className="flex"
-                  >
-                    <RecipeCard recipe={r} className="w-full" />
-                  </motion.li>
-                ))}
+                {recipes.map((r, i) => {
+                  const deal = filters.promo ? dealIndex.get(r.id) : undefined;
+                  return (
+                    <motion.li
+                      key={r.id}
+                      initial={{ opacity: 0, y: 10 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      transition={{ duration: 0.22, delay: Math.min(i, 10) * 0.035, ease: [0.22, 1, 0.36, 1] }}
+                      className="flex"
+                    >
+                      <RecipeCard recipe={r} className="w-full" footer={deal ? <DealRecipeFooter deal={deal} inCard /> : undefined} />
+                    </motion.li>
+                  );
+                })}
               </ul>
             </>
           )}

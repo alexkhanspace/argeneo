@@ -85,6 +85,9 @@ function ProductView({ product }: { product: ProductDetail }) {
   const r = rayon(product.rayon);
   const me = useMe();
   const preferred: PriceSource = me.data?.household.priceSource ?? 'drive';
+  // Produit Leclerc partagé par tous les foyers : seul l'administrateur de Kourses corrige sa
+  // contenance ou son rayon (SEC-1 / CAT-1) ; un produit perso reste modifiable par son foyer.
+  const canEdit = product.custom === true || me.data?.user.isAdmin === true;
   const [editing, setEditing] = useState(false);
   const navigate = useNavigate();
   const remove = useDeleteProduct();
@@ -118,9 +121,11 @@ function ProductView({ product }: { product: ProductDetail }) {
         subtitle={showLong ? product.labelLong : undefined}
         actions={
           <>
-            <Button variant="outline" leftIcon={<Pencil />} onClick={() => setEditing(true)}>
-              {product.custom ? 'Modifier' : 'Corriger'}
-            </Button>
+            {canEdit && (
+              <Button variant="outline" leftIcon={<Pencil />} onClick={() => setEditing(true)}>
+                {product.custom ? 'Modifier' : 'Corriger'}
+              </Button>
+            )}
             {product.custom && (
               <Button variant="ghost" className="text-danger-ink hover:bg-danger-soft" leftIcon={<Trash2 />} loading={remove.isPending} onClick={() => void del()}>
                 Supprimer
@@ -157,8 +162,8 @@ function ProductView({ product }: { product: ProductDetail }) {
         </div>
 
         <div className="flex min-w-0 flex-col gap-4">
-          <PriceCard product={product} preferred={preferred} onEdit={() => setEditing(true)} />
-          <PackCard product={product} onEdit={() => setEditing(true)} />
+          <PriceCard product={product} preferred={preferred} onEdit={canEdit ? () => setEditing(true) : undefined} />
+          <PackCard product={product} onEdit={canEdit ? () => setEditing(true) : undefined} />
           <HistoryCard product={product} />
         </div>
       </div>
@@ -171,7 +176,7 @@ function ProductView({ product }: { product: ProductDetail }) {
         </div>
       </div>
 
-      <ProductCorrectionDialog product={product} open={editing} onClose={() => setEditing(false)} />
+      {canEdit && <ProductCorrectionDialog product={product} open={editing} onClose={() => setEditing(false)} />}
     </>
   );
 }
@@ -180,7 +185,7 @@ function ProductView({ product }: { product: ProductDetail }) {
 // Prix et offres
 // ---------------------------------------------------------------------------
 
-function PriceCard({ product, preferred, onEdit }: { product: ProductDetail; preferred: PriceSource; onEdit: () => void }) {
+function PriceCard({ product, preferred, onEdit }: { product: ProductDetail; preferred: PriceSource; onEdit?: () => void }) {
   const unit = formatProductUnitPrice(product);
   const offers = [...product.offers].sort((a, b) => (a.source === preferred ? -1 : b.source === preferred ? 1 : 0));
   const fallback = product.priceSource && product.priceSource !== preferred;
@@ -191,7 +196,7 @@ function PriceCard({ product, preferred, onEdit }: { product: ProductDetail; pre
           <p className="text-[13px] font-semibold text-ink-soft">
             {product.custom ? 'Prix saisi par votre foyer' : product.priceSource ? `Prix ${SOURCE_LABEL[product.priceSource].toLowerCase()}` : 'Prix'}
           </p>
-          <Price cents={product.priceCents} size="xl" empty="Prix inconnu" />
+          <Price cents={product.priceCents} size="xl" empty="Prix inconnu" previousCents={regularPrice(product.promo, product.priceCents)} />
           {product.promo?.active && (
             <div className="mt-1 flex flex-wrap items-center gap-2">
               <PromoBadge promo={product.promo} size="md" />
@@ -210,9 +215,11 @@ function PriceCard({ product, preferred, onEdit }: { product: ProductDetail; pre
         <div className="mt-3 flex items-start gap-2 rounded-2xl bg-saffron-soft px-3.5 py-2.5 text-[13px] text-saffron-ink">
           <Info className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
           <span className="flex-1">Prix indicatif ajouté par le pack de produits frais : ajustez-le au prix constaté pour des listes justes.</span>
-          <Button size="sm" variant="ghost" className="-my-1 text-saffron-ink" onClick={onEdit}>
-            Ajuster
-          </Button>
+          {onEdit && (
+            <Button size="sm" variant="ghost" className="-my-1 text-saffron-ink" onClick={onEdit}>
+              Ajuster
+            </Button>
+          )}
         </div>
       )}
       {fallback && (
@@ -220,7 +227,7 @@ function PriceCard({ product, preferred, onEdit }: { product: ProductDetail; pre
           Pas d’offre {SOURCE_LABEL[preferred].toLowerCase()} disponible : prix {SOURCE_LABEL[product.priceSource as PriceSource].toLowerCase()} retenu.
         </p>
       )}
-      {product.custom && product.priceCents === null && (
+      {product.custom && product.priceCents === null && onEdit && (
         <Button size="sm" variant="soft" className="mt-3" leftIcon={<Pencil />} onClick={onEdit}>
           Ajouter un prix
         </Button>
@@ -234,6 +241,12 @@ function PriceCard({ product, preferred, onEdit }: { product: ProductDetail; pre
       )}
     </Card>
   );
+}
+
+/** Prix habituel barré d'une baisse de prix active (prix en rayon déjà baissé), sinon null. */
+function regularPrice(promo: ProductOfferDto['promo'], priceCents: number | null): number | null {
+  if (!promo?.active || promo.kind !== 'price_cut' || promo.regularPriceCents == null || priceCents == null) return null;
+  return promo.regularPriceCents > priceCents ? promo.regularPriceCents : null;
 }
 
 function OfferRow({ offer, retained }: { offer: ProductOfferDto; retained: boolean }) {
@@ -253,7 +266,7 @@ function OfferRow({ offer, retained }: { offer: ProductOfferDto; retained: boole
         </p>
       </div>
       <div className="flex shrink-0 flex-col items-end gap-1">
-        <Price cents={offer.priceCents} size="md" tone={offer.available ? 'ink' : 'soft'} />
+        <Price cents={offer.priceCents} size="md" tone={offer.available ? 'ink' : 'soft'} previousCents={offer.available ? regularPrice(offer.promo, offer.priceCents) : null} />
         {offer.promo?.active && <PromoBadge promo={offer.promo} size="sm" />}
       </div>
     </li>
@@ -284,7 +297,7 @@ function HistoryCard({ product }: { product: ProductDetail }) {
 // Contenance
 // ---------------------------------------------------------------------------
 
-function PackCard({ product, onEdit }: { product: ProductDetail; onEdit: () => void }) {
+function PackCard({ product, onEdit }: { product: ProductDetail; onEdit?: () => void }) {
   const pack = formatPack(product);
   const total = formatPackTotal(product);
   return (
@@ -306,11 +319,14 @@ function PackCard({ product, onEdit }: { product: ProductDetail; onEdit: () => v
           {pack
             ? `Contenance ${product.custom && product.packSource === 'manual' ? 'saisie par votre foyer' : packSourceLabel(product.packSource)}.`
             : 'Sans contenance, ni prix au kilo ni arrondi au conditionnement dans la liste de courses.'}
+          {!onEdit && !product.custom && ' Fiche partagée par tous les foyers : seul l’administrateur de Kourses peut la corriger.'}
         </p>
       </div>
-      <Button size="sm" variant={pack ? 'ghost' : 'soft'} leftIcon={<Pencil />} onClick={onEdit}>
-        {pack ? 'Corriger' : 'Indiquer'}
-      </Button>
+      {onEdit && (
+        <Button size="sm" variant={pack ? 'ghost' : 'soft'} leftIcon={<Pencil />} onClick={onEdit}>
+          {pack ? 'Corriger' : 'Indiquer'}
+        </Button>
+      )}
     </Card>
   );
 }

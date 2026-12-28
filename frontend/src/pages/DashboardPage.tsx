@@ -23,6 +23,7 @@ import { RecentActivity } from '@/features/dashboard/RecentActivity';
 import { Shortcuts, type ShortcutAction } from '@/features/dashboard/Shortcuts';
 import { TonightHero, TonightHeroSkeleton } from '@/features/dashboard/TonightHero';
 import { WeekRibbon, WeekRibbonSkeleton } from '@/features/dashboard/WeekRibbon';
+import { DealsSection } from '@/features/deals/DealsSection';
 import { PantryQuickAdd } from '@/features/pantry/PantryQuickAdd';
 import { useAddRecipeFlows } from '@/features/recipes/AddRecipeFlows';
 import { GenerateDialog } from '@/features/weeks/GenerateDialog';
@@ -50,7 +51,7 @@ function todayLine(meals: MealDto[]): string | null {
   return `Au menu aujourd’hui${NBSP}: ${list}`;
 }
 
-/** Page « Accueil » : repas du moment, semaine, budget et courses, placard, raccourcis. */
+/** Page « Accueil » : repas du moment, budget et courses, bons plans de la semaine, semaine, placard, raccourcis. */
 export default function DashboardPage() {
   const navigate = useNavigate();
   const now = useMinuteClock();
@@ -195,6 +196,11 @@ export default function DashboardPage() {
               activePersonCount={(persons.data ?? []).filter((p) => p.isActive).length}
             />
           </motion.div>
+          {recipeCount > 0 && (
+            <motion.div className="mt-6" {...reveal(0.08)}>
+              <DealsSection variant="dashboard" onIdeas={() => flows.start('promoIdeas')} />
+            </motion.div>
+          )}
           <Section title="Raccourcis" className="mt-8">
             <Shortcuts actions={shortcuts} />
           </Section>
@@ -222,6 +228,10 @@ export default function DashboardPage() {
                 />
               </motion.div>
             </div>
+
+            <motion.div className="mt-4 lg:mt-6" {...reveal(0.08)}>
+              <DealsSection variant="dashboard" onIdeas={() => flows.start('promoIdeas')} />
+            </motion.div>
 
             <motion.div className="mt-4 lg:mt-6" {...reveal(0.1)}>
               <WeekRibbon week={week.data} slots={slots} today={today} />

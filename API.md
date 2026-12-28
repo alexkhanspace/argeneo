@@ -76,7 +76,7 @@ et propose le mode manuel).
   - `settings` : **fusionné** avec les réglages existants ; une clé à `null` (ou des consignes vides)
     supprime le réglage (retour au défaut) ; une clé inconnue → `400`. Bornes :
     `weekdayMaxMinutes` et `weekendMaxMinutes` entiers 5–600, `newRecipesPerWeek` 0–7,
-    `shoppingDay` 1–7 (1 = lundi), `plannedLeftovers` et `autoRecipeImages` booléens,
+    `shoppingDay` 1–7 (1 = lundi), `plannedLeftovers`, `autoRecipeImages` et `economyMode` (mode économies par défaut du menu) booléens,
     `budgetLevel` `economique` | `equilibre` | `confort`, `plannerInstructions` ≤ 1000 caractères.
 - `POST /api/household/invite/regenerate` : owner uniquement (`403` sinon) ; l'ancien code
   d'invitation cesse aussitôt de fonctionner.
@@ -139,6 +139,7 @@ et propose le mode manuel).
 | DELETE | `/api/catalog/products/:id` | → `204` (produits personnels uniquement, sinon `403`) |
 | POST | `/api/catalog/products/:id/enrich` | → `ProductDetail` (Open Food Facts par EAN). `400` EAN interne « 2… » ou produit perso, `502` `off_unavailable` |
 | POST | `/api/catalog/fresh-pack` | → `FreshPackResponse` (≈ 60 produits frais courants à prix indicatifs ; idempotent) |
+| GET | `/api/deals` | query `limit?` (1–100, défaut 30), `forPersonIds?` (séparés par virgules) → `DealsResponse` (bons plans : promotions utiles en cuisine + recettes du foyer qui en profitent) |
 
 Règles :
 - **Disponible** = au moins une offre `nivactif` ∈ {1, 2, 3} et prix > 0 (les autres lignes sont importées mais
@@ -187,10 +188,43 @@ Règles :
   « pdt »…), classement par pertinence (libellé commençant par le mot, rayon attendu, similarité), produits
   disponibles d'abord ; sans `q`, ordre alphabétique. Les produits personnels du foyer sont inclus et favorisés,
   jamais ceux d'un autre foyer (`404`).
+- **Bons plans** (`GET /api/deals`, `modules/catalog/deals.ts`) — en quelques requêtes (promotions actives par
+  l'index partiel des promotions, ingrédients, liens), rapprochement en mémoire, sans recherche par produit :
+  - `promos` : produits **alimentaires** dont l'offre retenue du foyer est en promotion active **à remise chiffrable**
+    (`price_cut`, `instant_discount`, `loyalty` ; pas les simples mises en avant ; remise > 75 % jugée aberrante et
+    écartée). Prix habituel / prix payé (`regularPriceCents`, `dealPriceCents`) : baisse de prix = prix en rayon vs
+    prix habituel ; remise immédiate = prix remisé en caisse (dès `minQuantity`) ; ticket E.Leclerc = prix en rayon
+    moins le montant crédité. Retenus : les produits **équivalents** à un ingrédient d'une recette du foyer
+    (`ingredientKeys`), les **ingrédients de base** (`staple` : beurre, œufs, crème, farine, pâtes, riz, viande,
+    légumes… hors spécialités : saumon fumé, jambon cru, bio…) et les produits bruts des rayons fruits et légumes,
+    boucherie, poissonnerie ; **exclus** (sauf si une recette les utilise) : alcools, boissons, confiseries, épicerie
+    sucrée, apéritif, petit-déjeuner, bébé et produits préparés (chips, plats cuisinés, desserts, dés d'apéritif…).
+    Produits contenant un allergène ou un marqueur exclu (allergènes du produit + déduits du libellé) exclus.
+    Tri par `score` décroissant : remise (/10, ticket compté à 75 %) + 3 si une recette en profite (+0,5 par recette
+    de plus, plafonné) ou +1 s'il est seulement équivalent + économie (1 point par euro, 3 au plus) + 1,5 pour un
+    ingrédient de base. `reason` : « −30 % jusqu'au 10 janvier · pour Quiche lorraine et Pâtes carbonara (jusqu'à
+    0,85 € d'économie) », « … · utilisable pour Crêpes, mais votre produit habituel reste moins cher »,
+    « … · ingrédient de base » ; ticket : « 20 % crédités sur la carte E.Leclerc » ; lot : « dès 2 achetés ».
+  - **Produit équivalent** à un ingrédient : le produit lié lui-même, ou un libellé contenant tous les mots de la clé
+    (ou de son texte de recherche) dont le **premier mot** (nom du produit chez Leclerc) est un mot de la clé
+    (abréviations dépliées : « CR » crème, « PLET » poulet, « 1/2 » demi…), sans variante non demandée (allégé,
+    sans…, aromatisé, pané, sauce…) ni exclusion propre (œufs de caille, lait de coco, crème dessert, ail des ours…),
+    dans la même famille de rayon que le produit habituel, chiffrable pour l'unité de la recette, prix au kilo non
+    aberrant (entre 0,3 et 4 fois celui du produit habituel).
+  - **Économie** d'une recette cuisinée une fois cette semaine pour `servings` portions (Σ des facteurs de portion
+    des personnes retenues) = Σ, par ingrédient (hors produits de base et facultatifs), du meilleur « coût au prix
+    normal − coût au prix promo » du produit en promotion équivalent, retenu seulement si le produit remisé reste
+    **à prix comparable** (au plus 1,25 fois le prix au kilo normal du produit habituel).
+  - `recipes` : recettes non archivées compatibles avec les **allergies et régimes** des personnes retenues
+    (`forPersonIds`, défaut : toutes les personnes actives ; `exclusionsForPersonIds`), économie décroissante puis
+    coût par portion en promotion croissant ; `normalCostCents − dealCostCents = savingsCents`.
+  - Réutilisable : `computeRecipePromoSavings(db, hid, recipes)` (économie par recette, planning et changement de
+    plat), `loadPromoOffers`, `promptOffers` / `offerPromptLine` (lignes de prompt Gemini).
 - Services réutilisables (`modules/catalog/service.ts`) : `getPriceSource`, `getProductSummaries`,
   `searchProducts`, `findProductCandidates` (rapprochement ingrédient → produit, produits bruts privilégiés),
   `mapProductSummary`, `getProductDetail`, `listPromos`. Promotions (fonctions pures) : `modules/catalog/promo.ts`
-  (`effectivePrice`, `toProductPromo`, `buildOfferPromo`).
+  (`effectivePrice`, `toProductPromo`, `buildOfferPromo`, `promoPrices` : prix habituel / prix payé d'une
+  promotion active).
 
 ## Recettes — module `recipes`
 
@@ -273,6 +307,11 @@ Règles :
   - `POST /recipes/suggest` : `count` 1–6 (défaut 3), `instructions` ≤ 1000 ; idées nouvelles adaptées au foyer (profils,
     mémoire, saison, budget), en évitant les recettes connues ; toute idée contenant un allergène d'une personne active ou un
     marqueur exclu par le régime de **toutes** les personnes est retirée ; `origin: 'gemini'`.
+    `usePromos: true` : le prompt reçoit les promotions alimentaires actives utiles en cuisine (30 au plus, mêmes règles que
+    `GET /api/deals`, sans allergène du foyer : libellé, prix payé, prix habituel, remise, fin) et la consigne de les
+    utiliser ; si l'idée ne parle pas de promotion dans `assumptions`, une hypothèse « Profite des promotions de la
+    semaine : … (−30 %) » est ajoutée en tête d'après ses ingrédients. Sans promotion active : consigne de recettes
+    particulièrement économiques. Sans Gemini : `503` (inchangé).
 - **Photos** : générées par Gemini (photo culinaire 4:3, sans texte ni personne) ou envoyées (type vérifié sur le contenu ;
   HEIC refusé avec un message) ; l'ancienne photo est supprimée du disque ; `imageUrl` = `/api/media/recipes/<uuid>.<ext>`,
   `imageSource` = `generated` | `upload`. Réglage du foyer `autoRecipeImages` : photo générée en tâche de fond à chaque
@@ -284,7 +323,8 @@ Règles :
 - **Journal** : `recipe_created` `{ recipeId, title, origin, ingredientCount }` (pack : un seul événement
   `{ title: 'Pack de démarrage (N recettes)', starterPack: true, count, recipeIds }`) ; `recipe_updated` `{ recipeId, title }`
   (`PUT`) ou `{ recipeId, title, archived }` (archivage/restauration).
-- Limites : `parse` 30/min, `suggest` 20/min, `image/generate` 10/min.
+- Limites de débit (par adresse IP, par minute, `429 rate_limited` au-delà) : `POST /recipes` et `PUT /recipes/:id` 30,
+  `parse` 30, `suggest` 10, `image/generate` 10.
 - **Services réutilisables** :
   - `modules/recipes/service.ts` : `getRecipeSummaries(db, householdId, ids)` → `Map<id, RecipeSummary>` (archivées incluses,
     coûts à jour, en lot) ; `getRecipeSummary`, `listRecipes`, `getRecipeDetail(db, hid, id, servings?)`,
@@ -308,7 +348,7 @@ Règles :
 | GET | `/api/weeks` | query `from?`, `to?` → `WeekSummary[]` |
 | GET | `/api/weeks/:start` | → `WeekDetail` (crée la semaine vide si absente) |
 | PATCH | `/api/weeks/:start` | `UpdateWeekRequest` → `WeekDetail` |
-| POST | `/api/weeks/:start/generate` | `GenerateWeekRequest` → `WeekDetail` (Gemini, repli heuristique) |
+| POST | `/api/weeks/:start/generate` | `GenerateWeekRequest` → `WeekDetail` (Gemini, repli heuristique ; 5/min) |
 | GET | `/api/meals/:id` | → `MealDto` |
 | PATCH | `/api/meals/:id` | `UpdateMealRequest` → `MealDto` |
 | POST | `/api/meals/:id/swap` | `SwapMealRequest` → `SwapProposal[]` (2 à 3 propositions) |
@@ -372,7 +412,10 @@ absence d'un autre foyer → `404` ; `:id` non UUID ou date invalide → `400`.
   « souvent sautés »), budget et coût déjà engagé, consignes ponctuelles et permanentes, placard à DLC proche,
   repas des 3 semaines précédentes, taux de repas non cuisinés par jour et créneau (12 semaines), nombre
   maximal de nouvelles recettes (`newRecipesMax`, sinon `settings.newRecipesPerWeek`, sinon 1 ; 0–7).
-  Réponse JSON stricte `{ meals: [{ date, slot, kind, recipeId, newRecipe?, note }], notes }`.
+  Réponse JSON stricte `{ meals: [{ date, slot, kind, recipeId, newRecipe?, note }], notes }`. Chaque recette
+  dont des ingrédients sont en promotion porte « en promo cette semaine : −0,35 €/portion (lardons, crème) ».
+  **Échéance** de l'appel : 60 s, réessais compris (`deadlineMs`) — au-delà, repli heuristique, toujours avant le
+  délai de nginx.
 - **Validation de chaque repas** : recette du foyer non archivée (code `R…`, identifiant ou titre exact),
   compatible avec **tous les présents** (allergènes et marqueurs de régime, y compris déduits des ingrédients),
   adaptée au créneau (plat, soupe ou salade le midi/soir ; petit-déjeuner dédié), jamais deux fois dans la
@@ -392,7 +435,19 @@ absence d'un autre foyer → `404` ; `:id` non UUID ou date invalide → `400`.
   semaine au plus, jamais deux jours de suite, jamais pour du poisson). Sans recette possible, le repas reste
   « à planifier » avec une note. `generatedBy: 'heuristic'`, `generationNotes` explique la méthode (et la
   raison du repli : IA non configurée ou en échec).
-- Les repas remplis repassent `planned` (note = justification). Événements `menu_generated` (et
+- **Mode économies** (`economy: true`, défaut : réglage du foyer `settings.economyMode`, sinon `false`) :
+  - heuristique : coût par portion **promotions déduites** comparé à la médiane des plats du foyer (± 5 points),
+    et bonus proportionnel à l'économie due aux promotions (1 point par 0,20 €/portion, 4 au plus) ; variété,
+    allergies, régimes et temps restent pris en compte ;
+  - Gemini : section « Mode économies (prioritaire) » (recettes les moins chères et en promotion, sans répéter un
+    plat, nouvelles recettes économiques) + liste des promotions alimentaires de la semaine (40 au plus : libellé,
+    prix payé et habituel, remise, fin, codes R… des recettes concernées) ;
+  - `generationNotes` se termine par « Mode économies : 3 recettes profitent des promos : −4,20 €. » (ou « …
+    aucune de vos recettes ne profite des promotions de cette semaine… »).
+  Hors mode économies : léger bonus promotion dans l'heuristique (0,75 point au plus) et « 2 recettes profitent
+  des promos : −1,10 €. » en fin de notes quand c'est le cas. Note du repas : « En promotion cette semaine :
+  lardons fumés (−0,80 €). ». Économie d'une recette : voir **Bons plans** (`GET /api/deals`).
+- Les repas remplis repassent `planned` (note = justification). Événements `menu_generated` (`economy` en plus) (et
   `recipe_created` pour chaque nouvelle recette ; rapprochements produits et photo automatique
   — `autoRecipeImages` — en tâche de fond).
 
@@ -403,16 +458,22 @@ absence d'un autre foyer → `404` ; `:id` non UUID ou date invalide → `400`.
   `kind: 'leftovers'` : `leftoversOfMealId` (repas-recette plus tôt dans la même semaine, `400` sinon), absent
   = repas-recette précédent (au plus la veille), `null` = aucun ; `titleOverride` (≤ 120), `guests` (0–50),
   `servingsOverride` (0,25–100, arrondi au quart, `null` = calcul), `locked`, `note` (≤ 500). Changer le contenu
-  d'un repas « non cuisiné » le replanifie (`planned`).
+  d'un repas « non cuisiné » le replanifie (`planned`). **« Replanifier ce repas »** : `status: 'planned'` (seule
+  valeur acceptée, `400` sinon) rouvre explicitement un repas cuisiné ou non cuisiné : statut `planned`,
+  `cookedAt`, `skippedReason` et `skippedAction` effacés, recette conservée (avec `recipeId: null`, il redevient
+  « à planifier ») ; les ingrédients déjà mis au placard par une annulation y restent ; sans effet sur un repas
+  déjà prévu.
 - `POST /api/meals/:id/swap` (repas `planned`, sinon `409`) : recettes du foyer compatibles avec les présents
   et adaptées au créneau, hors recette actuelle, classées selon `mode` — `other` (score de l'heuristique),
-  `cheaper` (coût par portion inférieur), `faster` (temps total inférieur), `healthier` (kcal, légumes, soupe,
+  `cheaper` (coût par portion **promotions de la semaine déduites** inférieur à celui du plat actuel ; raison
+  « 1,90 € la portion au lieu de 4,50 €, grâce aux promos (lardons fumés). » ; l'idée Gemini reçoit alors les
+  promotions), `faster` (temps total inférieur), `healthier` (kcal, légumes, soupe,
   salade, poisson…), `use_expiring` (produits du placard à DLC proche) — puis complétées si besoin ; une recette
   déjà prévue ailleurs dans la semaine n'est proposée qu'en dernier recours (raison « Déjà prévue mardi soir
   cette semaine. »). + 1 idée Gemini (`draft`, non enregistrée, label `week.swap`) si l'IA est configurée.
   `reason` en français (« Prête en 25 min (au lieu de 55 min). », « 1,20 € la portion au lieu de 2,10 €. »),
   `estimatedCostCents` = coût par portion × portions. Pour appliquer : `PATCH /api/meals/:id { recipeId }`,
-  ou `POST /api/recipes` (brouillon) puis `PATCH`.
+  ou `POST /api/recipes` (brouillon) puis `PATCH`. Limité à 20 demandes par minute et par adresse IP.
 - `POST /api/meals/:id/cooked` : `true` → `cooked` + `cookedAt` (événement `meal_cooked`) ; `false` → `planned`.
   `400` pour un repas sans recette, à l'extérieur ou libre ; `409` pour un repas « non cuisiné ».
 - `POST /api/meals/:id/skip` (« prévu mais pas cuisiné », repas `planned` avec recette ; `409` sinon) :
@@ -460,6 +521,7 @@ absence d'un autre foyer → `404` ; `:id` non UUID ou date invalide → `400`.
 | POST | `/api/shopping/lists/from-week/:start` | `GenerateListRequest` → `ShoppingListDetail` |
 | POST | `/api/shopping/lists/:id/items` | `AddShoppingItemRequest` → `ShoppingItemDto` (`201` ; `200` si fusionné avec une ligne existante) |
 | PATCH | `/api/shopping/items/:id` | `UpdateShoppingItemRequest` → `ShoppingItemDto` |
+| POST | `/api/shopping/items/:id/adopt-promo` | `AdoptPromoRequest` (facultatif : `productId?`) → `ShoppingItemDto` (`409` sans promotion avantageuse) |
 | DELETE | `/api/shopping/items/:id` | → `204` |
 | POST | `/api/shopping/lists/:id/complete` | `CompleteListRequest` → `ShoppingListDetail` (+ `completion`) |
 | GET | `/api/shopping/lists/:id/export` | query `format` = `txt` (défaut) \| `csv` → fichier texte (`attachment`) |
@@ -491,6 +553,19 @@ personnel d'un autre foyer → `404` ; `:id` non UUID ou date invalide → `400`
   remise par lot (« BRI : 6,42 € / 2 UVC ») appliquée aux lots complets. Produit indisponible → `null`.
 - `ShoppingItemDto.usedFor` : repas liés (date, créneau, titre courant), triés ; `checkedAt` : heure de la coche ;
   `recurringItemId` : article récurrent d'origine.
+- **Restes** (lignes « menu ») : `leftoverCents` = valeur de ce qui restera après les repas de la semaine (paquets ×
+  contenance − besoin, part du montant payé ; `0` s'il ne reste rien à 8 % d'un paquet près, absent si l'achat ou le
+  besoin n'est pas chiffrable), `leftoverText` (« 400 g resteront au placard ») ; total `leftoverEstimatedCents`
+  (toute liste). C'est ce qui est rangé au placard à la fin des courses (même calcul).
+- **Promotions** (liste **active** seulement, prix du jour) : `promoSavingsCents` = économies déjà comprises dans le
+  total grâce aux promotions actives des produits de la liste (prix habituel, sinon prix en rayon, × paquets − montant
+  payé ; baisse de prix et remise immédiate, pas le ticket E.Leclerc crédité sur la carte) ;
+  `ShoppingItemDto.promoAlternative` (ligne « menu » non cochée) = produit **équivalent** (mêmes règles que le
+  rapprochement : même produit demandé, pas de variante non demandée) en promotion active (baisse de prix, remise
+  immédiate, ticket E.Leclerc) qui couvre le **même besoin** pour au moins 0,10 € de moins en caisse — la plus forte
+  économie : `{ product, savingCents, reason }` (« Remise immédiate de 34 % en caisse jusqu’au 3 janv. : 1 paquet pour
+  2,10 € au lieu de 3,29 €. ») ; `possibleSavingsCents` = somme des `savingCents`. Proposée aussi pour un lien
+  confirmé par le foyer (si son produit fait partie des équivalents) : c'est une suggestion, jamais appliquée seule.
 - `GET /shopping/lists` : liste active d'abord, puis plus récentes (`completed_at`, sinon création).
 
 ### Génération depuis le menu (`POST /shopping/lists/from-week/:start`)
@@ -515,6 +590,16 @@ personnel d'un autre foyer → `404` ; `:id` non UUID ou date invalide → `400`
   réduit d'autant (un article n'est jamais compté deux fois) ; la ligne disparaît si le reste est ≤ 8 % du besoin, ou
   si l'article du placard n'a pas de quantité. Unités non convertibles : article ignoré. Détail dans
   `lastGeneration.pantry` (`fully` : ligne retirée).
+- **Produit acheté** (prix de caisse réaliste) : les ingrédients sont regroupés par le produit **lié** (lien
+  ingrédient → produit : le moins cher au kilo, qui sert à **estimer une portion** — coût des recettes inchangé). Si
+  aucun lien de la ligne n'est **confirmé** par le foyer, la ligne achète, parmi les produits **équivalents** du lien
+  (`rankCandidates` de `recipes/matching.ts` : même produit demandé, pas de variante non demandée, prix au kilo
+  plausible ; le produit lié doit en faire partie), celui qui **coûte le moins en caisse** pour couvrir le besoin de
+  la semaine (paquets × prix payé : remise immédiate et remise par lot comprises) ; à ±5 % près, le moins cher au kilo
+  l'emporte (`modules/shopping/purchase.ts`). Ex. : 600 g de pommes de terre → sac de 1 kg à 1,49 € plutôt que
+  2,5 kg à 2,99 € ; 1,2 kg → le sac de 2,5 kg (2,99 € contre 2 × 1,49 €). Un besoin **compté en pièces** (« 1 poulet »)
+  prend le poids d'une pièce propre à chaque produit (poulet entier de 1,3 kg = 1 paquet, pas un carton de 10 kg).
+  Un lien confirmé est toujours acheté tel quel. Produit lié non chiffrable (sans contenance) : conservé.
 - **Ligne « menu »** : `neededQty`/`baseUnit` = besoin restant ; `packages` = `packagesFor` (tolérance 8 %, produit
   vendu à la pièce = 1 pièce), sinon 1 ; `quantityText` lisible : « 2 paquets · 750 g nécessaires (250 g au placard) »,
   « 1 paquet · 11 gousses nécessaires », « 3 pièces · 3 poivrons nécessaires » (besoin exprimé dans l'unité de la
@@ -543,7 +628,16 @@ personnel d'un autre foyer → `404` ; `:id` non UUID ou date invalide → `400`
   `voice`, `missing`, `recurring` ; `menu` → `400`), `rayon`/`isFood` (sinon ceux du produit, sinon devinés du
   libellé : « ampoules » → maison & bazar, « liquide vaisselle » → entretien ; inconnu → `autre`, non alimentaire).
   Une ligne **non cochée hors menu** du même produit (ou, sans produit, de même libellé) est **complétée** (paquets
-  additionnés, plafonnés à 99) au lieu d'être dupliquée → `200`.
+  additionnés, plafonnés à 99) au lieu d'être dupliquée → `200`. `clientOpId` (facultatif, 1–100 caractères :
+  identifiant de l'opération de la file hors ligne) : un second envoi avec le même identifiant pour la même liste
+  n'ajoute rien et renvoie l'article ajouté ou complété la première fois (`200`, même si la liste est terminée depuis) ;
+  `409` si cet article a été supprimé depuis (table `shopping_item_ops`, migration 081).
+- `POST /items/:id/adopt-promo` (ligne « menu » non cochée d'une liste active, sinon `409`) : la ligne passe au produit
+  de `promoAlternative` (ou au produit `productId`, s'il est lui aussi une promotion équivalente plus avantageuse ;
+  sinon `409`) : produit, rayon, paquets, prix et quantité recalculés pour le même besoin. Le produit devient le lien
+  de l'ingrédient en **non confirmé** (`source: 'auto'` : une prochaine génération le garde tant qu'il reste le moins
+  cher en caisse) ; un lien **confirmé** par le foyer n'est pas remplacé (la génération suivante revient à son produit
+  et repropose la promotion). Plus d'alternative (promotion terminée, prix changés) → `409`.
 - `PATCH /items/:id` : `checked` (`checkedAt` = maintenant / effacé), `packages` (1–99 ; prix et texte des lignes « menu »
   recalculés), `label`, `quantityText` (remplace le texte calculé d'une ligne « menu »), `note`, `rayon`, `isFood`,
   `productId` (`null` retire le produit et le prix ; un autre produit : rayon, prix et paquets d'une ligne « menu »
@@ -555,7 +649,8 @@ personnel d'un autre foyer → `404` ; `:id` non UUID ou date invalide → `400`
 
 Liste active uniquement (`409` sinon). `actualTotalCents` (1 – 10 000 000) → dépense (`createExpense`, date du jour,
 rattachée à la semaine de la liste, `listId`) ; `moveToPantry: true` → articles **alimentaires cochés** au placard
-(`addedVia: 'shopping'`, quantité achetée = paquets × contenance, sinon besoin ; surgelés au congélateur, crèmerie,
+(`addedVia: 'shopping'`, quantité achetée = paquets × contenance, sinon besoin — pour une ligne « menu », seulement le
+**reste** après les repas prévus, `leftoverCents`/`leftoverText` : le besoin des repas est réputé mangé ; surgelés au congélateur, crèmerie,
 fromages, viandes, poissons, traiteur au frigo, fruits et légumes selon le produit, le reste au placard ; sans date) ;
 `carryOverUnchecked: true` → les articles non cochés sont recopiés sur une nouvelle liste active. Réponse : la liste
 terminée + `completion` (`expenseId`, `pantryItemsCreated`, `carriedOver`). Événement `list_completed` (`listId`,
@@ -601,8 +696,10 @@ création) ; `Cache-Control: no-store`.
 - `RecurringItemDto.nextDueWeek` : lundi du prochain ajout (`lastAddedWeek` + `everyNWeeks` semaines, au plus tôt la
   semaine en cours ; semaine en cours si jamais ajouté) ; `null` si désactivé. Liste : actifs d'abord, puis libellé.
 - Services réutilisables (`modules/shopping/service.ts`) : `getOrCreateActiveList`, `getListDetail`, `generateFromWeek`,
-  `addItem`, `updateItem`, `reportMissing`, `completeList`, `loadPantryStock`, `isRecurringDue`, `nextDueWeek` ;
-  `consolidate.ts` : `consolidateShopping`, `finalizeLine`, `linePrice` ; `export.ts` : `shoppingListToText`,
+  `addItem`, `updateItem`, `adoptPromo`, `reportMissing`, `completeList`, `loadPantryStock`, `isRecurringDue`, `nextDueWeek` ;
+  `consolidate.ts` : `consolidateShopping`, `finalizeLine`, `linePrice` ; `purchase.ts` (pur) : `choosePurchase`,
+  `purchaseOption`, `promoAlternative`, `promoSavingCents`, `leftoverBase` ; `recipes/matching.ts` : `rankCandidates`,
+  `findEquivalentProducts` ; `export.ts` : `shoppingListToText`,
   `shoppingListToCsv` ; `substitutes.ts` : `heuristicSubstitutes`, `rankOtherRecipes`.
 
 ### Front (`api/queries/shopping.ts`)
@@ -618,11 +715,26 @@ création) ; `Cache-Control: no-store`.
   (`onlineManager` de TanStack Query), au retour sur l'onglet, à intervalle croissant ou au lancement suivant. Les
   lectures superposent les modifications encore en file ; un refus du serveur (`4xx`) abandonne la modification avec un
   toast et relit la liste. Résultat : `{ status: 'synced', item? }` ou `{ status: 'queued' }` (hors ligne). La file est
-  liée au foyer connecté (abandonnée si un autre foyer se connecte sur l'appareil).
+  liée au foyer connecté (abandonnée si un autre foyer se connecte sur l'appareil). Chaque ajout part avec
+  `clientOpId` = identifiant de l'opération en file : un renvoi après une réponse perdue renvoie l'article déjà ajouté
+  (pas de doublon) ; un ajout déjà tenté n'est plus modifié (les changements suivants deviennent des modifications
+  distinctes, envoyées après lui).
 - En ligne seulement (erreur `network` claire sinon) : `useGenerateList(defaultStart)` (`{ start?, ...GenerateListRequest }`,
   envoie d'abord les coches en attente), `useCompleteList()` (`{ listId, ...CompleteListRequest }`, refusé tant que des
   coches de la liste attendent le réseau), `useReportMissing()`, `useCreateRecurring()`, `useUpdateRecurring()`
-  (optimiste), `useDeleteRecurring()`. Export : `exportUrl(listId, 'txt' | 'csv')`, `fetchExportText(listId)`.
+  (optimiste), `useDeleteRecurring()`, `useAdoptPromo()` (`{ item, productId? }` → `POST /items/:id/adopt-promo` :
+  la ligne passe aussitôt au produit en promotion — montant réduit de `savingCents`, paquets lus dans `reason` —, puis
+  réponse du serveur et relecture de la liste ; annulé en cas de refus `409`). Export : `exportUrl(listId, 'txt' | 'csv')`,
+  `fetchExportText(listId)`.
+- Écran (`pages/ShoppingPage.tsx`, `features/shopping/*`) : le résumé distingue « À payer en caisse (estimé) »
+  (`estimatedCents`, comparé au budget par la jauge) et « Coût des repas de la semaine » (`weekEstimatedCostCents`),
+  « dont X € de produits qui resteront au placard » (`leftoverEstimatedCents`, info-bulle) et explique l'écart quand
+  les restes pèsent (≥ 5 € ou ≥ 10 % du montant) ; « −X € grâce aux promos » (`promoSavingsCents`) ; bons plans
+  (somme des `promoAlternative.savingCents` des lignes non cochées = `possibleSavingsCents`) avec « Voir les bons plans »
+  (filtre sur ces lignes, figé à l'ouverture). Ligne : prix habituel barré (`promo.regularPriceCents`, sinon
+  `priceCents`, × paquets) pour une baisse de prix ou une remise immédiate active, encart « En promo : … · économisez
+  X € » + « Prendre », reste « 1,9 kg restera au placard · ~0,80 € » (`leftoverText`, `leftoverCents` ≥ 0,10 €). Fin des
+  courses : « Ranger les produits au placard » précise que seuls les restes des articles du menu y vont.
 - Invalidations : génération → courses, récurrents, semaines, historique ; fin des courses → courses, placard,
   statistiques, dépenses, historique, semaines ; « il manque » → courses, placard, statistiques, historique ;
   remplacement de produit mémorisé (`rememberProduct`) → recettes, correspondances d'ingrédients, semaines.
@@ -913,6 +1025,10 @@ Les actions vocales sont **exécutées par le front** en appelant les endpoints 
   `timeout`, `blocked` (filtre de sécurité), `recitation`, `empty`, `invalid_output` (réponse
   inexploitable après réessai), `no_image`. Sans clé configurée, le message est « L'assistant IA n'est
   pas configuré (clé GEMINI_API_KEY absente). » (sans `details`).
+- **Échéance par appel** (texte/JSON) : `deadlineMs` (défaut 90 s) couvre réessais, demande de correction et replis
+  de schéma ; chaque requête est bornée au temps restant et aucun réessai n'est tenté s'il ne reste pas assez de
+  temps → `timeout` (« L'assistant IA met trop de temps à répondre. »). La génération de la semaine utilise 60 s
+  pour que son repli heuristique réponde avant le délai de nginx vers l'API (120 s).
 - Audio envoyé par le front (champ multipart `audio` de `/api/recipes/parse`, `/api/pantry/parse`,
   `/api/voice/interpret`) : toujours un **WAV PCM 16 bits mono à 16 kHz** (`audio/wav`, ≈ 32 ko/s), produit par
   `frontend/src/lib/audio` (`useVoiceRecorder`, `blobToWav`) quel que soit le format d'enregistrement du navigateur

@@ -5,6 +5,7 @@ import { parseFrNumber } from '../../domain/units';
 import { HttpError, geminiUnavailable } from '../../lib/errors';
 import { audioPart, getGemini, type GeminiClient, type GeminiPart, type JsonSchema } from '../../services/gemini';
 import { buildHouseholdContext, contextToPrompt } from '../../services/gemini/context';
+import { loadPromoOffers, offerMatchesKey, offerPromptLine, promptOffers, type PromoOffer } from '../catalog/deals';
 import { parseRecipeTextFallback } from './fallback';
 import {
   exclusionsFor,
@@ -382,14 +383,30 @@ const SUGGEST_SYSTEM = `Tu es le cuisinier de Kourses, une application familiale
 Les allergies sont des exclusions strictes : aucune recette proposée ne doit contenir un allergène d'une personne du foyer. Respecte les régimes déclarés et évite ce que les personnes n'aiment pas.
 ${RECIPE_DRAFT_GUIDE}`;
 
+/** Promotions listées dans le prompt des idées « avec les promos ». */
+const MAX_SUGGEST_PROMOS = 30;
+
+/** Produits en promotion utilisés par un brouillon (ingrédients équivalents), les plus remisés d'abord. */
+export function promosUsedBy(draft: RecipeDraft, offers: readonly PromoOffer[]): PromoOffer[] {
+  const used = new Set<PromoOffer>();
+  for (const ing of draft.ingredients ?? []) {
+    const key = keyOf(ing.name ?? '');
+    if (!key) continue;
+    for (const o of offers) if (offerMatchesKey(o, { key, linked: null })) used.add(o);
+  }
+  return [...used].sort((a, b) => b.pct - a.pct || a.product.id - b.product.id);
+}
+
 /**
  * Nouvelles idées de recettes adaptées au foyer (Gemini) ; évite les recettes déjà
  * connues et exclut toute idée contenant un allergène d'une personne active. 503 sans Gemini.
+ * `usePromos` : le prompt reçoit les promotions alimentaires actives (libellé, prix, remise, fin) et
+ * les idées doivent les utiliser ; `assumptions` dit lesquelles (complété d'après les ingrédients).
  */
 export async function suggestRecipes(
   db: Queryable,
   householdId: Uuid,
-  req: { count?: number; instructions?: string },
+  req: { count?: number; instructions?: string; usePromos?: boolean },
   opts: { gemini?: GeminiClient } = {},
 ): Promise<RecipeDraft[]> {
   const gemini = opts.gemini ?? getGemini();
@@ -410,6 +427,16 @@ export async function suggestRecipes(
     ? DIET_FLAG_CODES.filter((f) => persons.every((p) => p.diets.some((d) => dietMap.get(d)?.has(f))))
     : [];
   const exclusions = { allergens: allergyEx.allergens, flags: [...new Set([...allergyEx.flags, ...sharedFlags])] };
+  const promos = req.usePromos ? promptOffers({ offers: await loadPromoOffers(db, householdId), matches: new Map() }, MAX_SUGGEST_PROMOS, exclusions) : [];
+  const promoLines = req.usePromos
+    ? promos.length
+      ? [
+          '# Promotions alimentaires de la semaine (Leclerc)',
+          ...promos.map((o) => offerPromptLine(o)),
+          'Chaque idée doit utiliser au moins un de ces produits en promotion (plusieurs si possible) pour faire des économies ; la première hypothèse (assumptions) dit quels produits en promotion sont utilisés et ce que cela fait gagner.',
+        ]
+      : ['Aucune promotion alimentaire en cours cette semaine : propose des recettes particulièrement économiques et dis-le dans assumptions.']
+    : [];
 
   const lines = [
     contextToPrompt(ctx),
@@ -417,6 +444,7 @@ export async function suggestRecipes(
     ctx.settings.budgetLevel ? `Niveau de budget : ${BUDGET_HINT[ctx.settings.budgetLevel] ?? ctx.settings.budgetLevel}.` : null,
     known.length ? `Recettes déjà connues du foyer (ne pas les reproposer, ni de variante trop proche) : ${known.map((k) => k.title).join(' ; ')}.` : null,
     req.instructions ? `Demande du foyer : ${req.instructions}` : null,
+    ...promoLines,
     `Propose exactement ${count} recette(s) nouvelle(s) et variée(s), pour ${Math.max(2, ctx.persons.length || 4)} portions chacune sauf demande contraire.`,
     'Renseigne assumptions avec une phrase expliquant pourquoi cette idée convient au foyer.',
   ].filter(Boolean);
@@ -449,5 +477,15 @@ export async function suggestRecipes(
   return result
     .filter((d) => !knownNorm.has(normName(d.title)))
     .filter((d) => isCompatible({ allergens: d.allergens ?? [], dietFlags: d.dietFlags ?? [] }, exclusions))
-    .slice(0, count);
+    .slice(0, count)
+    .map((d) => {
+      if (!promos.length) return d;
+      // Hypothèse « promotions » garantie, d'après les ingrédients de l'idée.
+      const assumptions = d.assumptions ?? [];
+      if (assumptions.some((a) => /promo/i.test(a))) return d;
+      const used = promosUsedBy(d, promos);
+      if (!used.length) return d;
+      const list = used.slice(0, 3).map((o) => `${o.product.label.toLocaleLowerCase('fr-FR')} (−${Math.round(o.pct)}\u00a0%)`);
+      return { ...d, assumptions: [`Profite des promotions de la semaine\u00a0: ${list.join(', ')}.`, ...assumptions] };
+    });
 }

@@ -23,6 +23,7 @@ import type {
 } from '@shared/api-types';
 import { api } from '@/api/client';
 import { qk } from '@/api/queryKeys';
+import { invalidateDeals } from './deals';
 
 /**
  * Module « semaine » : planning, repas, absences (API.md, section Semaine).
@@ -182,8 +183,9 @@ export function useGenerateWeek() {
     onSuccess: (week, { start }) => {
       qc.setQueryData(qk.week(week.startDate), week);
       if (week.startDate !== start) qc.setQueryData(qk.week(start), week);
-      // De nouvelles recettes peuvent avoir été créées (Gemini).
+      // De nouvelles recettes peuvent avoir été créées (Gemini) : elles peuvent profiter des promos.
       invalidatePlanning(qc, { skipWeeks: true, recipes: true });
+      invalidateDeals(qc);
     },
   });
 }
@@ -201,7 +203,7 @@ export interface UpdateMealVariables {
 
 const SIMPLE_MEAL_FIELDS = ['titleOverride', 'guests', 'servingsOverride', 'locked', 'note', 'kind'] as const;
 
-/** PATCH /meals/:id (recette, type, invités, portions, verrou, note, restes). */
+/** PATCH /meals/:id (recette, type, invités, portions, verrou, note, restes, `status: 'planned'` pour rouvrir). */
 export function useUpdateMeal() {
   const qc = useQueryClient();
   return useMutation({
@@ -229,9 +231,12 @@ export function useUpdateMeal() {
     onError: (_err, _vars, ctx) => restore(qc, ctx?.snapshots),
     onSuccess: (meal, { patch }) => {
       storeMeal(qc, meal);
-      const contentChanged = patch.recipeId !== undefined || patch.kind !== undefined || patch.leftoversOfMealId !== undefined;
+      // `status: 'planned'` (« Replanifier ce repas ») : le repas compte de nouveau dans les courses,
+      // et les statistiques de la recette changent s'il était cuisiné.
+      const reopened = patch.status !== undefined;
+      const contentChanged = patch.recipeId !== undefined || patch.kind !== undefined || patch.leftoversOfMealId !== undefined || reopened;
       const quantityChanged = patch.guests !== undefined || patch.servingsOverride !== undefined;
-      invalidatePlanning(qc, { shopping: contentChanged || quantityChanged });
+      invalidatePlanning(qc, { shopping: contentChanged || quantityChanged, recipes: reopened });
     },
   });
 }
@@ -279,7 +284,10 @@ export function useAdoptProposal() {
     },
     onSuccess: ({ meal, created }) => {
       storeMeal(qc, meal);
-      if (created) qc.setQueryData(qk.recipe(created.id), created);
+      if (created) {
+        qc.setQueryData(qk.recipe(created.id), created);
+        invalidateDeals(qc);
+      }
       invalidatePlanning(qc, { recipes: !!created });
     },
   });

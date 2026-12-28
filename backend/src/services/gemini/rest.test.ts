@@ -524,3 +524,62 @@ describe('parseJsonText / stripJsonFences', () => {
     expect(() => parseJsonText('pas de JSON ici')).toThrow(/JSON invalide/);
   });
 });
+
+describe('échéance globale par appel (deadlineMs)', () => {
+  const slowFetch = () => {
+    let calls = 0;
+    const fetchImpl = ((_url: string, init?: RequestInit) => {
+      calls++;
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('Opération interrompue', 'AbortError')));
+      });
+    }) as typeof fetch;
+    return { fetchImpl, calls: () => calls };
+  };
+
+  it('une réponse trop lente est interrompue à l’échéance : 503 timeout', async () => {
+    const slow = slowFetch();
+    const { client } = makeClient(slow.fetchImpl, { textTimeoutMs: 60_000 });
+    const started = Date.now();
+    const err = await client.generateJson({ label: 'week.generate', parts: 'x', schema: RecipeSchema, deadlineMs: 150 }).catch((e) => e);
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(err).toBeInstanceOf(HttpError);
+    expect(err).toMatchObject({ status: 503, code: 'gemini_unavailable', details: { reason: 'timeout' } });
+    expect((err as Error).message).toBe("L'assistant IA met trop de temps à répondre. Réessayez dans un instant.");
+    expect(slow.calls()).toBe(1);
+    // generateText aussi.
+    const t = await client.generateText({ label: 'ai.text', parts: 'x', deadlineMs: 100 }).catch((e) => e);
+    expect(t).toMatchObject({ status: 503, details: { reason: 'timeout' } });
+  });
+
+  it('pas de nouvel essai qui dépasserait l’échéance (réessais et correction compris)', async () => {
+    let clock = 0;
+    const server = () => {
+      clock += 50_000; // chaque réponse « prend » 50 s
+      return apiError(503, 'Service indisponible', 'UNAVAILABLE')();
+    };
+    const { fetchImpl, calls } = fakeFetch(server);
+    const { client } = makeClient(fetchImpl, { now: () => clock, sleep: async (ms) => void (clock += ms) });
+    const err = await client.generateJson({ label: 'x', parts: 'x', schema: RecipeSchema }).catch((e) => e);
+    expect(err).toMatchObject({ status: 503, details: { reason: 'server' } });
+    // Échéance par défaut de 90 s : un seul réessai (50 s + 1 s + 50 s), pas de troisième essai.
+    expect(calls).toHaveLength(2);
+
+    // Sortie invalide puis échéance dépassée : la demande de correction n'est pas envoyée.
+    clock = 0;
+    const invalid = fakeFetch(() => {
+      clock += 95_000;
+      return textReply('pas du JSON')();
+    });
+    const c2 = makeClient(invalid.fetchImpl, { now: () => clock }).client;
+    const e2 = await c2.generateJson({ label: 'x', parts: 'x', schema: RecipeSchema, validate: (v) => z.object({ name: z.string() }).parse(v) }).catch((e) => e);
+    expect(e2).toMatchObject({ status: 503, details: { reason: 'timeout' } });
+    expect(invalid.calls).toHaveLength(1);
+  });
+
+  it('dans les temps : comportement inchangé', async () => {
+    const { fetchImpl } = fakeFetch([textReply('{"name":"Soupe","servings":2}')]);
+    const { client } = makeClient(fetchImpl);
+    await expect(client.generateJson({ label: 'x', parts: 'x', schema: RecipeSchema, deadlineMs: 5_000 })).resolves.toEqual({ name: 'Soupe', servings: 2 });
+  });
+});

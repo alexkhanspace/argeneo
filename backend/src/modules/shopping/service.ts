@@ -18,6 +18,7 @@ import type {
   Uuid,
 } from '@shared/api-types';
 import { Db, type Queryable } from '../../db/pool';
+import { formatEurosFr } from '../../domain/budget';
 import { MEAL_SLOT_ORDER, RAYON_BY_CODE } from '../../domain/reference';
 import { rayonFromLabel } from '../../domain/rayons';
 import { convertBase, round } from '../../domain/units';
@@ -31,13 +32,15 @@ import { guessLocation } from '../pantry/parse';
 import { getScaledIngredientsBatch } from '../recipes/cost';
 import { effectiveGramsPerPiece, herbPieceGrams, isFreshHerbKey } from '../recipes/pricing';
 import { gramsPerPieceFor, keyOf } from '../recipes/ingredients';
-import { pickCandidate, searchTextForKey, setIngredientLink } from '../recipes/matching';
+import { findEquivalentProducts, pickCandidate, searchTextForKey, setIngredientLink, storeAutoLink, type LinkRequest } from '../recipes/matching';
 import { buildWeek, ensureWeek, loadMealRow } from '../weeks/service';
 import {
   addNeeds,
   composeQuantityText,
   consolidateShopping,
   finalizeLine,
+  formatNeed,
+  intrinsicGramsPerPiece,
   linePrice,
   packagesText,
   packFor,
@@ -49,6 +52,7 @@ import {
 } from './consolidate';
 import type {
   AddItemParsed,
+  AdoptPromoParsed,
   CompleteListParsed,
   GenerateListParsed,
   RecurringInputParsed,
@@ -57,6 +61,18 @@ import type {
   UpdateItemParsed,
 } from './schemas';
 import { PACKAGES_MAX } from './schemas';
+import {
+  leftoverBase,
+  leftoverCents,
+  lineGramsPerPieceOf,
+  needFromInfo,
+  promoAlternative,
+  promoSavingCents,
+  readPurchaseInfo,
+  type PromoAlternative,
+  type PurchaseInfo,
+  type PurchaseNeed,
+} from './purchase';
 import { buildMissingSuggestions } from './substitutes';
 import type { GeminiClient } from '../../services/gemini';
 
@@ -69,11 +85,14 @@ import type { GeminiClient } from '../../services/gemini';
  *   getOrCreateActiveList(db, householdId)      id de la liste active
  *   getListDetail(db, householdId, listId)      ShoppingListDetail
  *   generateFromWeek(db, householdId, userId, date, options)
- *   addItem / updateItem / deleteItem, completeList, reportMissing
+ *   addItem / updateItem / adoptPromo / deleteItem, completeList, reportMissing
  *   listRecurring / createRecurring / updateRecurring / deleteRecurring
  *
  * Prix : une liste active est rechiffrée à la lecture avec les prix courants du catalogue
  * (source préférée du foyer) ; une liste terminée garde les prix du jour des courses.
+ * Économies (purchase.ts) : chaque ligne « menu » achète le format le moins cher en caisse pour le
+ * besoin (sauf lien confirmé) ; à la lecture, restes après les repas (`leftoverCents`), économies
+ * dues aux promotions et alternatives équivalentes en promotion (liste active).
  */
 
 const NBSP = '\u00a0';
@@ -122,6 +141,8 @@ export interface ItemRow {
   line_key: string | null;
   need_text: string | null;
   recurring_item_id: Uuid | null;
+  /** PurchaseInfo (lignes « menu » générées depuis la migration 081), null sinon. */
+  purchase_info: unknown;
 }
 
 const LIST_SELECT = `SELECT l.id, l.household_id, l.week_id, l.title, l.status, l.generated_at, l.completed_at, l.created_at,
@@ -130,7 +151,8 @@ const LIST_SELECT = `SELECT l.id, l.household_id, l.week_id, l.title, l.status, 
   LEFT JOIN weeks w ON w.id = l.week_id AND w.household_id = l.household_id`;
 
 const ITEM_COLUMNS = `id, list_id, product_id, label, ingredient_key, needed_qty, base_unit, quantity_text, packages, price_cents,
-  estimated_cents, rayon, is_food, source, meal_ids, checked, checked_at, note, position, created_at, line_key, need_text, recurring_item_id`;
+  estimated_cents, rayon, is_food, source, meal_ids, checked, checked_at, note, position, created_at, line_key, need_text, recurring_item_id,
+  purchase_info`;
 
 interface RecurringRow {
   id: Uuid;
@@ -277,11 +299,28 @@ async function loadUsedFor(db: Queryable, householdId: Uuid, mealIds: Uuid[]): P
   return map;
 }
 
-function mapItem(r: ItemRow, product: ProductSummary | null, usedFor: Map<Uuid, UsedFor>): ShoppingItemDto {
+/** Économies d'une ligne (lecture) : reste après les repas, promotion équivalente, économie due aux promotions. */
+interface ItemEconomics {
+  leftoverCents: number | null;
+  leftoverText: string | null;
+  promoAlternative: PromoAlternative | null;
+  promoReason: string | null;
+  promoSavingCents: number;
+}
+
+function mapItem(r: ItemRow, product: ProductSummary | null, usedFor: Map<Uuid, UsedFor>, eco?: ItemEconomics): ShoppingItemDto {
   const meals = (r.meal_ids ?? [])
     .map((id) => usedFor.get(id))
     .filter((m): m is UsedFor => !!m)
     .sort((a, b) => slotKey(a.date, a.slot).localeCompare(slotKey(b.date, b.slot)));
+  const extra: Partial<ShoppingItemDto> = {};
+  if (eco?.leftoverCents != null) {
+    extra.leftoverCents = eco.leftoverCents;
+    if (eco.leftoverText) extra.leftoverText = eco.leftoverText;
+  }
+  if (eco?.promoAlternative && eco.promoReason) {
+    extra.promoAlternative = { product: eco.promoAlternative.option.product, savingCents: eco.promoAlternative.savingCents, reason: eco.promoReason };
+  }
   return {
     id: r.id,
     product,
@@ -302,6 +341,7 @@ function mapItem(r: ItemRow, product: ProductSummary | null, usedFor: Map<Uuid, 
     checkedAt: r.checked_at,
     recurringItemId: r.recurring_item_id,
     createdAt: r.created_at,
+    ...extra,
   };
 }
 
@@ -338,10 +378,100 @@ async function refreshPrices(db: Queryable, householdId: Uuid, rows: ItemRow[], 
   );
 }
 
-async function itemDtos(db: Queryable, householdId: Uuid, rows: ItemRow[], opts: { refresh: boolean }): Promise<ShoppingItemDto[]> {
+// =============================================================================
+// Économies : restes après les repas, promotions équivalentes
+// =============================================================================
+
+/** Reste d'une ligne « menu » après les repas prévus (unité de la ligne), null si non chiffrable. */
+function lineLeftover(
+  item: Pick<ItemRow, 'packages' | 'needed_qty' | 'base_unit' | 'ingredient_key' | 'product_id'> & { purchase_info?: unknown },
+  product: ProductSummary | null,
+): { left: number; onePack: number } | null {
+  const info = readPurchaseInfo(item.purchase_info);
+  const gpp = lineGramsPerPieceOf(info, product?.id ?? null, menuGramsPerPiece(item.ingredient_key, product));
+  return leftoverBase(item.packages, item.needed_qty == null ? null : Number(item.needed_qty), item.base_unit, product, gpp);
+}
+
+/** Besoin d'une ligne « menu » enregistrée, pour recalculer un achat (null si inconnu). */
+function rowNeed(r: ItemRow, info: PurchaseInfo, product: ProductSummary): PurchaseNeed | null {
+  return needFromInfo(r.needed_qty == null ? null : Number(r.needed_qty), r.base_unit, info, r.ingredient_key, product.id, menuGramsPerPiece(r.ingredient_key, product));
+}
+
+/** Produits équivalents chiffrables d'une ligne (le produit actuel doit en faire partie). */
+function rowCandidates(info: PurchaseInfo | null, product: ProductSummary | null, products: Map<number, ProductSummary>): ProductSummary[] | null {
+  if (!info || !product || info.candidateIds.length < 2 || !info.candidateIds.includes(product.id)) return null;
+  return info.candidateIds.map((id) => products.get(id)).filter((p): p is ProductSummary => !!p && p.available && p.priceCents != null);
+}
+
+/** Alternative en promotion d'une ligne « menu » non cochée d'une liste active. */
+function rowPromoAlternative(r: ItemRow, product: ProductSummary | null, products: Map<number, ProductSummary>, only?: number): PromoAlternative | null {
+  if (r.source !== 'menu' || r.checked || !product) return null;
+  const info = readPurchaseInfo(r.purchase_info);
+  const candidates = rowCandidates(info, product, products);
+  if (!info || !candidates) return null;
+  const need = rowNeed(r, info, product);
+  return need ? promoAlternative(need, product, candidates, { only }) : null;
+}
+
+/** Avantage d'une promotion en clair (« Remise immédiate de 34 % en caisse »). */
+function promoHeadline(product: ProductSummary): string {
+  const promo = product.promo;
+  if (!promo) return 'Promotion';
+  if (promo.benefit) return promo.benefit;
+  const pct = promo.discountPct != null ? `${String(round(promo.discountPct, 1)).replace('.', ',')}${NBSP}%` : null;
+  if (promo.kind === 'price_cut') return pct ? `Prix baissé de ${pct}` : 'Prix baissé';
+  if (promo.kind === 'instant_discount') return pct ? `Remise immédiate de ${pct} en caisse` : 'Remise immédiate en caisse';
+  if (promo.kind === 'loyalty') return pct ? `${pct} crédités sur la carte E.Leclerc` : 'Avantage crédité sur la carte E.Leclerc';
+  return 'Promotion';
+}
+
+/** « Remise immédiate de 34 % en caisse jusqu'au 3 janv. : 1 paquet pour 2,10 € au lieu de 3,29 €. » */
+export function promoReason(alt: PromoAlternative, need: Pick<PurchaseNeed, 'displayUnit' | 'unit'>): string {
+  const p = alt.option.product;
+  const until = p.promo?.endsOn ? ` jusqu’au ${shortDateFr(p.promo.endsOn)}` : '';
+  const pk = packagesText(alt.option.packages, p, packFor(p, need.displayUnit ?? null, need.unit));
+  return `${promoHeadline(p)}${until}${NBSP}: ${pk} pour ${formatEurosFr(alt.option.estimatedCents)} au lieu de ${formatEurosFr(alt.current.estimatedCents)}.`;
+}
+
+/** « 1,9 kg restera au placard », « 3 œufs resteront au placard ». */
+function leftoverText(r: ItemRow, rest: { left: number } | null): string | null {
+  if (!rest || rest.left <= 0 || !r.base_unit) return null;
+  const qty = r.base_unit === 'piece' ? Math.floor(rest.left * 2 + 1e-9) / 2 : Math.floor(rest.left + 1e-9);
+  if (!(qty > 0)) return null;
+  const text = formatNeed(qty, r.base_unit, null, r.label);
+  const n = text.startsWith('½') ? 0.5 : Number((/^(\d+(?:,\d+)?)/.exec(text)?.[1] ?? '1').replace(',', '.'));
+  return `${text} ${n >= 2 ? 'resteront' : 'restera'} au placard`;
+}
+
+function itemEconomics(r: ItemRow, product: ProductSummary | null, products: Map<number, ProductSummary>, active: boolean): ItemEconomics {
+  const rest = r.source === 'menu' ? lineLeftover(r, product) : null;
+  const alt = active ? rowPromoAlternative(r, product, products) : null;
+  const info = alt ? readPurchaseInfo(r.purchase_info) : null;
+  return {
+    leftoverCents: r.source === 'menu' ? leftoverCents(r.estimated_cents, r.packages, rest) : null,
+    leftoverText: r.source === 'menu' ? leftoverText(r, rest) : null,
+    promoAlternative: alt,
+    promoReason: alt && info ? promoReason(alt, { displayUnit: info.displayUnit, unit: r.base_unit ?? 'piece' }) : null,
+    promoSavingCents: active ? promoSavingCents(product, r.packages, r.estimated_cents) : 0,
+  };
+}
+
+interface ItemsWithEconomics {
+  items: ShoppingItemDto[];
+  leftoverCents: number;
+  promoSavingsCents: number;
+  possibleSavingsCents: number;
+}
+
+async function itemDtosWithEconomics(db: Queryable, householdId: Uuid, rows: ItemRow[], opts: { refresh: boolean; active: boolean }): Promise<ItemsWithEconomics> {
   const productIds = rows.map((r) => r.product_id).filter((id): id is number => id != null);
+  // Produits équivalents des lignes « menu » non cochées (alternatives en promotion, prix du jour).
+  const candidateIds = opts.active
+    ? rows.filter((r) => r.source === 'menu' && !r.checked).flatMap((r) => readPurchaseInfo(r.purchase_info)?.candidateIds ?? [])
+    : [];
+  const ids = [...new Set([...productIds, ...candidateIds])];
   const [products, usedFor] = await Promise.all([
-    productIds.length ? getProductSummaries(db, householdId, productIds) : Promise.resolve(new Map<number, ProductSummary>()),
+    ids.length ? getProductSummaries(db, householdId, ids) : Promise.resolve(new Map<number, ProductSummary>()),
     loadUsedFor(
       db,
       householdId,
@@ -349,12 +479,26 @@ async function itemDtos(db: Queryable, householdId: Uuid, rows: ItemRow[], opts:
     ),
   ]);
   if (opts.refresh) await refreshPrices(db, householdId, rows, products);
-  return rows.map((r) => mapItem(r, r.product_id != null ? (products.get(r.product_id) ?? null) : null, usedFor));
+  const out: ItemsWithEconomics = { items: [], leftoverCents: 0, promoSavingsCents: 0, possibleSavingsCents: 0 };
+  for (const r of rows) {
+    const product = r.product_id != null ? (products.get(r.product_id) ?? null) : null;
+    const eco = itemEconomics(r, product, products, opts.active);
+    out.items.push(mapItem(r, product, usedFor, eco));
+    out.leftoverCents += eco.leftoverCents ?? 0;
+    out.promoSavingsCents += eco.promoSavingCents;
+    if (eco.promoAlternative && eco.promoReason) out.possibleSavingsCents += eco.promoAlternative.savingCents;
+  }
+  return out;
+}
+
+async function itemDtos(db: Queryable, householdId: Uuid, rows: ItemRow[], opts: { refresh: boolean; active?: boolean }): Promise<ShoppingItemDto[]> {
+  return (await itemDtosWithEconomics(db, householdId, rows, { refresh: opts.refresh, active: opts.active ?? false })).items;
 }
 
 async function loadItemDto(db: Queryable, householdId: Uuid, itemId: Uuid): Promise<ShoppingItemDto> {
   const row = await db.one<ItemRow>(`SELECT ${ITEM_COLUMNS} FROM shopping_items WHERE id = $1 AND household_id = $2`, [itemId, householdId], 'Article introuvable.');
-  const [dto] = await itemDtos(db, householdId, [row], { refresh: false });
+  const list = await db.maybeOne<{ status: string }>('SELECT status FROM shopping_lists WHERE id = $1 AND household_id = $2', [row.list_id, householdId]);
+  const [dto] = await itemDtos(db, householdId, [row], { refresh: false, active: list?.status === 'active' });
   return dto;
 }
 
@@ -384,7 +528,9 @@ function storedPantryUse(v: unknown): PantryUse[] {
 export async function getListDetail(db: Queryable, householdId: Uuid, listId: Uuid): Promise<ShoppingListDetail> {
   const list = await loadListRow(db, householdId, listId);
   const rows = await loadItems(db, householdId, listId);
-  const items = sortItems(await itemDtos(db, householdId, rows, { refresh: list.status === 'active' }));
+  const active = list.status === 'active';
+  const eco = await itemDtosWithEconomics(db, householdId, rows, { refresh: active, active });
+  const items = sortItems(eco.items);
 
   const [household, weekCost, actual] = await Promise.all([
     db.one<{ weekly_budget_cents: number | null }>('SELECT weekly_budget_cents FROM households WHERE id = $1', [householdId]),
@@ -443,6 +589,8 @@ export async function getListDetail(db: Queryable, householdId: Uuid, listId: Uu
     unpricedCount: unpriced,
     weekEstimatedCostCents: weekCost && weekCost.n > 0 ? Number(weekCost.total) : null,
     lastGeneration: publicGenerationInfo(list.generation_info),
+    leftoverEstimatedCents: eco.leftoverCents,
+    ...(active ? { promoSavingsCents: eco.promoSavingsCents, possibleSavingsCents: eco.possibleSavingsCents } : {}),
   };
 }
 
@@ -531,14 +679,21 @@ interface NewItem {
   recurringItemId?: Uuid | null;
   checked?: boolean;
   checkedAt?: IsoDateTime | null;
+  /** Lignes « menu » : informations d'achat (alternatives en promotion, restes). */
+  purchaseInfo?: PurchaseInfo | null;
+}
+
+/** purchase_info à enregistrer (jsonb), null sans information. */
+function purchaseJson(info: PurchaseInfo | null | undefined): string | null {
+  return info ? JSON.stringify(info) : null;
 }
 
 async function insertItem(db: Queryable, householdId: Uuid, listId: Uuid, it: NewItem, position: number): Promise<Uuid> {
   const row = await db.one<{ id: Uuid }>(
     `INSERT INTO shopping_items (list_id, household_id, product_id, label, ingredient_key, needed_qty, base_unit, quantity_text, need_text,
                                  packages, price_cents, estimated_cents, rayon, is_food, source, meal_ids, note, line_key, recurring_item_id,
-                                 checked, checked_at, position)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::uuid[], $17, $18, $19, $20, $21, $22)
+                                 checked, checked_at, position, purchase_info)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::uuid[], $17, $18, $19, $20, $21, $22, $23::jsonb)
      RETURNING id`,
     [
       listId,
@@ -563,6 +718,7 @@ async function insertItem(db: Queryable, householdId: Uuid, listId: Uuid, it: Ne
       it.checked ?? false,
       it.checkedAt ?? null,
       position,
+      purchaseJson(it.purchaseInfo),
     ],
   );
   return row.id;
@@ -593,6 +749,9 @@ async function findMergeable(db: Queryable, householdId: Uuid, listId: Uuid, pro
  * complétée (paquets additionnés) au lieu d'être dupliquée : `created` vaut alors false.
  */
 export async function addItem(db: Queryable, householdId: Uuid, listId: Uuid, body: AddItemParsed): Promise<{ item: ShoppingItemDto; created: boolean }> {
+  // Ajout déjà reçu (file hors ligne rejouée) : l'article ajouté alors est renvoyé, même si la liste est terminée depuis.
+  const replay = body.clientOpId ? await findClientOp(db, householdId, listId, body.clientOpId) : null;
+  if (replay) return replay;
   await assertActive(db, householdId, listId);
   const product = await productOrNull(db, householdId, body.productId);
   const label = capitalize(body.label ?? product?.label ?? '');
@@ -602,40 +761,80 @@ export async function addItem(db: Queryable, householdId: Uuid, listId: Uuid, bo
   const source: ShoppingItemSource = body.source ?? 'manual';
 
   return inTransaction(db, async (tx) => {
-    const existing = await findMergeable(tx, householdId, listId, product, key);
-    if (existing) {
-      const merged = Math.min(PACKAGES_MAX, existing.packages + packages);
-      const price = product ? linePrice(product, merged) : { priceCents: existing.price_cents, estimatedCents: existing.price_cents == null ? null : existing.price_cents * merged };
-      await tx.exec(
-        `UPDATE shopping_items SET packages = $3, price_cents = $4, estimated_cents = $5,
-                quantity_text = coalesce($6, quantity_text), note = coalesce($7, note), updated_at = now()
-          WHERE id = $1 AND household_id = $2`,
-        [existing.id, householdId, merged, price.priceCents, price.estimatedCents, body.quantityText ?? null, body.note ?? null],
+    if (body.clientOpId) {
+      // Réserve l'identifiant d'opération (un envoi concurrent attend la fin de cette transaction).
+      const reserved = await tx.maybeOne<{ list_id: Uuid }>(
+        `INSERT INTO shopping_item_ops (list_id, client_op_id, household_id) VALUES ($1, $2, $3)
+         ON CONFLICT (list_id, client_op_id) DO NOTHING RETURNING list_id`,
+        [listId, body.clientOpId, householdId],
       );
-      return { item: await loadItemDto(tx, householdId, existing.id), created: false };
+      if (!reserved) {
+        const again = await findClientOp(tx, householdId, listId, body.clientOpId);
+        if (again) return again;
+        throw conflict('Cet ajout a déjà été pris en compte, puis l’article a été retiré de la liste.');
+      }
     }
-    const price = linePrice(product, packages);
-    const id = await insertItem(
-      tx,
-      householdId,
-      listId,
-      {
-        productId: product?.id ?? null,
-        label,
-        ingredientKey: key,
-        quantityText: body.quantityText ?? null,
-        packages,
-        ...price,
-        rayon,
-        isFood,
-        source,
-        note: body.note ?? null,
-      },
-      await nextPosition(tx, listId),
-    );
-    await tx.exec('UPDATE shopping_lists SET updated_at = now() WHERE id = $1', [listId]);
-    return { item: await loadItemDto(tx, householdId, id), created: true };
+    const result = await addItemTx(tx, householdId, listId, body, { product, label, key, rayon, isFood, packages, source });
+    if (body.clientOpId) {
+      await tx.exec('UPDATE shopping_item_ops SET item_id = $3 WHERE list_id = $1 AND client_op_id = $2', [listId, body.clientOpId, result.item.id]);
+    }
+    return result;
   });
+}
+
+/** Ajout déjà reçu avec cet identifiant d'opération : article ajouté (ou complété) alors, `created: false`. */
+async function findClientOp(db: Queryable, householdId: Uuid, listId: Uuid, clientOpId: string): Promise<{ item: ShoppingItemDto; created: boolean } | null> {
+  const op = await db.maybeOne<{ item_id: Uuid | null }>(
+    `SELECT o.item_id FROM shopping_item_ops o
+      WHERE o.list_id = $1 AND o.client_op_id = $2 AND o.household_id = $3
+        AND EXISTS (SELECT 1 FROM shopping_items i WHERE i.id = o.item_id AND i.household_id = o.household_id)`,
+    [listId, clientOpId, householdId],
+  );
+  return op?.item_id ? { item: await loadItemDto(db, householdId, op.item_id), created: false } : null;
+}
+
+/** Ajout (ou complément d'une ligne identique) dans la transaction d'addItem. */
+async function addItemTx(
+  tx: Queryable,
+  householdId: Uuid,
+  listId: Uuid,
+  body: AddItemParsed,
+  it: { product: ProductSummary | null; label: string; key: string | null; rayon: RayonCode; isFood: boolean; packages: number; source: ShoppingItemSource },
+): Promise<{ item: ShoppingItemDto; created: boolean }> {
+  const { product, label, key, rayon, isFood, packages, source } = it;
+  const existing = await findMergeable(tx, householdId, listId, product, key);
+  if (existing) {
+    const merged = Math.min(PACKAGES_MAX, existing.packages + packages);
+    const price = product ? linePrice(product, merged) : { priceCents: existing.price_cents, estimatedCents: existing.price_cents == null ? null : existing.price_cents * merged };
+    await tx.exec(
+      `UPDATE shopping_items SET packages = $3, price_cents = $4, estimated_cents = $5,
+              quantity_text = coalesce($6, quantity_text), note = coalesce($7, note), updated_at = now()
+        WHERE id = $1 AND household_id = $2`,
+      [existing.id, householdId, merged, price.priceCents, price.estimatedCents, body.quantityText ?? null, body.note ?? null],
+    );
+    return { item: await loadItemDto(tx, householdId, existing.id), created: false };
+  }
+  const price = linePrice(product, packages);
+  const id = await insertItem(
+    tx,
+    householdId,
+    listId,
+    {
+      productId: product?.id ?? null,
+      label,
+      ingredientKey: key,
+      quantityText: body.quantityText ?? null,
+      packages,
+      ...price,
+      rayon,
+      isFood,
+      source,
+      note: body.note ?? null,
+    },
+    await nextPosition(tx, listId),
+  );
+  await tx.exec('UPDATE shopping_lists SET updated_at = now() WHERE id = $1', [listId]);
+  return { item: await loadItemDto(tx, householdId, id), created: true };
 }
 
 /** PATCH /shopping/items/:id */
@@ -740,8 +939,70 @@ export async function updateItem(db: Queryable, householdId: Uuid, itemId: Uuid,
   const remember = body.rememberProduct ?? row.source === 'menu';
   if (productChanged && product && remember && row.ingredient_key) {
     await setIngredientLink(db, householdId, row.ingredient_key, product.id);
+    if (row.purchase_info) {
+      await db.exec(`UPDATE shopping_items SET purchase_info = jsonb_set(purchase_info, '{linkConfirmed}', 'true') WHERE id = $1 AND household_id = $2`, [itemId, householdId]);
+    }
   }
   return loadItemDto(db, householdId, itemId);
+}
+
+/**
+ * POST /shopping/items/:id/adopt-promo — la ligne « menu » passe au produit équivalent en promotion
+ * (promoAlternative, ou `productId` s'il en est un) : produit, rayon, paquets, prix et texte recalculés
+ * pour le même besoin ; le produit devient le lien de l'ingrédient en NON confirmé (source 'auto' :
+ * une prochaine génération le garde tant qu'il reste le moins cher en caisse), sauf lien confirmé
+ * par le foyer, toujours respecté. 409 si la liste est terminée, la ligne cochée ou la promotion
+ * plus avantageuse.
+ */
+export async function adoptPromo(db: Queryable, householdId: Uuid, itemId: Uuid, body: AdoptPromoParsed): Promise<ShoppingItemDto> {
+  return inTransaction(db, async (tx) => {
+    const row = await tx.one<ItemRow>(
+      `SELECT ${ITEM_COLUMNS} FROM shopping_items WHERE id = $1 AND household_id = $2 FOR UPDATE`,
+      [itemId, householdId],
+      'Article introuvable.',
+    );
+    const list = await loadListRow(tx, householdId, row.list_id);
+    if (list.status !== 'active') throw conflict('Cette liste de courses est terminée : ses produits ne changent plus.');
+    if (row.checked) throw conflict('Cet article est déjà dans le caddie : décochez-le pour changer de produit.');
+    const info = readPurchaseInfo(row.purchase_info);
+    const ids = [row.product_id, ...(info?.candidateIds ?? [])].filter((x): x is number => x != null);
+    const products = ids.length ? await getProductSummaries(tx, householdId, ids) : new Map<number, ProductSummary>();
+    const current = row.product_id != null ? (products.get(row.product_id) ?? null) : null;
+    const alt = rowPromoAlternative(row, current, products, body.productId);
+    if (!alt || !info) {
+      throw conflict(
+        body.productId != null
+          ? 'Ce produit n’est pas une promotion plus avantageuse pour cet article.'
+          : 'Plus aucune promotion avantageuse pour cet article : la liste a été mise à jour.',
+      );
+    }
+    const { option } = alt;
+    const product = option.product;
+    const nextInfo: PurchaseInfo = { ...info, productId: product.id, gramsPerPiece: option.gramsPerPiece };
+    const pack = packFor(product, info.displayUnit, row.base_unit);
+    const quantityText = row.need_text ? composeQuantityText(packagesText(option.packages, product, pack), row.need_text) : row.quantity_text;
+    await tx.exec(
+      `UPDATE shopping_items SET product_id = $3, rayon = $4, is_food = $5, packages = $6, price_cents = $7, estimated_cents = $8,
+              needed_qty = $9, quantity_text = $10, purchase_info = $11::jsonb, updated_at = now()
+        WHERE id = $1 AND household_id = $2`,
+      [
+        itemId,
+        householdId,
+        product.id,
+        rayonCode(product.rayon),
+        product.isFood,
+        option.packages,
+        option.priceCents,
+        option.estimatedCents,
+        option.lineQty,
+        quantityText,
+        JSON.stringify(nextInfo),
+      ],
+    );
+    // Mémorisé pour l'ingrédient, sans jamais remplacer un lien confirmé par le foyer.
+    if (row.ingredient_key) await storeAutoLink(tx, householdId, row.ingredient_key, product.id);
+    return loadItemDto(tx, householdId, itemId);
+  });
 }
 
 /** DELETE /shopping/items/:id */
@@ -811,10 +1072,18 @@ function lineToNewItem(line: ConsolidatedLine): NewItem {
     source: 'menu',
     mealIds: line.mealIds,
     lineKey: line.lineKey,
+    purchaseInfo: line.purchase,
   };
 }
 
 export const COMPLEMENT_NOTE = 'Complément de la ligne déjà cochée.';
+
+/** Informations d'achat pour un besoin multiplié par `factor` (complément, besoins additionnés). */
+function scaledPurchaseInfo(info: PurchaseInfo | null | undefined, factor: number): PurchaseInfo | null {
+  if (!info) return null;
+  if (!info.pieces || !Number.isFinite(factor) || factor <= 0) return { ...info, pieces: null };
+  return { ...info, pieces: { ...info.pieces, count: round(info.pieces.count * factor, 3) } };
+}
 
 /**
  * Régénération d'une ligne « menu » déjà cochée (même clé) :
@@ -850,6 +1119,7 @@ function checkedOutcome(line: ConsolidatedLine, it: NewItem, match: ItemRow, oth
     item: {
       ...it,
       neededQty: extra,
+      purchaseInfo: scaledPurchaseInfo(it.purchaseInfo, extra / line.neededQty),
       packages,
       ...price,
       needText: fin.needText,
@@ -863,7 +1133,7 @@ async function updateMenuRow(db: Queryable, householdId: Uuid, rowId: Uuid, it: 
   await db.exec(
     `UPDATE shopping_items SET product_id = $3, label = $4, ingredient_key = $5, needed_qty = $6, base_unit = $7, quantity_text = $8,
             need_text = $9, packages = $10, price_cents = $11, estimated_cents = $12, rayon = $13, is_food = $14, meal_ids = $15::uuid[],
-            line_key = $16, updated_at = now()
+            line_key = $16, purchase_info = $17::jsonb, updated_at = now()
       WHERE id = $1 AND household_id = $2`,
     [
       rowId,
@@ -882,6 +1152,7 @@ async function updateMenuRow(db: Queryable, householdId: Uuid, rowId: Uuid, it: 
       it.isFood,
       it.mealIds ?? [],
       it.lineKey ?? null,
+      purchaseJson(it.purchaseInfo),
     ],
   );
 }
@@ -926,6 +1197,19 @@ async function loadProvided(db: Queryable, householdId: Uuid, mealIds: Uuid[]): 
   return {
     has: (mealId, ing) => (ing.product != null && keys.has(`${mealId}|p:${ing.product.id}`)) || keys.has(`${mealId}|k:${ing.ingredientKey}`),
   };
+}
+
+/** Ingrédients liés à un produit et mis sur la liste (une demande par clé) : recherche de leurs produits équivalents. */
+function equivalentRequests(meals: ConsolidateMeal[], opts: { includeStaples: boolean; includeOptional: boolean }): LinkRequest[] {
+  const out = new Map<string, LinkRequest>();
+  for (const m of meals) {
+    for (const i of m.ingredients) {
+      if (!i.product || !i.ingredientKey || i.notPurchased || out.has(i.ingredientKey)) continue;
+      if ((i.pantryStaple && !opts.includeStaples) || (i.optional && !opts.includeOptional)) continue;
+      out.set(i.ingredientKey, { key: i.ingredientKey, baseUnit: i.baseUnit, unit: i.unit, gramsPerPiece: intrinsicGramsPerPiece(i, i.product) });
+    }
+  }
+  return [...out.values()];
 }
 
 /** Cumul des prises sur le placard (génération additive : anciennes + nouvelles). */
@@ -982,7 +1266,10 @@ export async function generateFromWeek(
     ingredients: (scaled[i] ?? []).filter((ing) => !provided?.has(m.id, ing)),
   }));
   const pantry = body.subtractPantry === false ? null : await loadPantryStock(db, householdId, today);
-  const result = consolidateShopping(meals, { pantry, includeStaples: body.includeStaples === true, includeOptional: body.includeOptional === true });
+  // Produits équivalents de chaque ingrédient lié : format le moins cher en caisse, promotions équivalentes.
+  const include = { includeStaples: body.includeStaples === true, includeOptional: body.includeOptional === true };
+  const equivalents = await findEquivalentProducts(db, householdId, equivalentRequests(meals, include));
+  const result = consolidateShopping(meals, { pantry, ...include, equivalents });
   const replace = body.replaceMenuItems !== false;
 
   const listId = await inTransaction(db, async (tx) => {
@@ -1043,6 +1330,7 @@ export async function generateFromWeek(
             ...it,
             label: match.label,
             neededQty: needed,
+            purchaseInfo: needed != null && line.neededQty ? scaledPurchaseInfo(it.purchaseInfo, needed / line.neededQty) : it.purchaseInfo,
             packages: fin.packages,
             priceCents: fin.priceCents,
             estimatedCents: fin.estimatedCents,
@@ -1192,22 +1480,16 @@ function readableQuantity(qty: number, unit: BaseUnit): { quantity: number; unit
  * lisible ; null s'il ne reste rien (au plus la tolérance d'un paquet), ou si l'achat ou le besoin
  * n'est pas chiffrable. Le besoin des repas est réputé consommé par ces repas : s'il allait au
  * placard, il serait déduit de toutes les listes suivantes alors qu'il aura été mangé (un repas
- * annulé y remet ses ingrédients, voir weeks/meals.ts).
+ * annulé y remet ses ingrédients, voir weeks/meals.ts). Même calcul que `leftoverCents` (lineLeftover).
  */
 export function leftoverQuantity(
-  item: Pick<ItemRow, 'packages' | 'needed_qty' | 'base_unit' | 'ingredient_key'>,
+  item: Pick<ItemRow, 'packages' | 'needed_qty' | 'base_unit' | 'ingredient_key'> & { product_id?: number | null; purchase_info?: unknown },
   product: ProductSummary | null,
 ): { quantity: number; unit: UnitCode } | null {
-  if (item.needed_qty == null || !item.base_unit || !product?.packQty || !product.packUnit) return null;
-  const need = Number(item.needed_qty);
-  if (!Number.isFinite(need) || need < 0) return null;
-  const gpp = menuGramsPerPiece(item.ingredient_key, product);
-  const onePack = convertBase(product.packQty, product.packUnit, item.base_unit, gpp);
-  if (onePack == null || !(onePack > 0)) return null;
-  const left = item.packages * onePack - need;
-  if (left <= onePack * PANTRY_TOLERANCE + 1e-9) return null;
+  const rest = lineLeftover({ ...item, product_id: item.product_id ?? product?.id ?? null }, product);
+  if (!rest || rest.left <= 0 || !item.base_unit) return null;
   // Ce qui se compte : demi-unité inférieure ; grammes et millilitres arrondis.
-  const qty = item.base_unit === 'piece' ? Math.floor(left * 2 + 1e-9) / 2 : Math.floor(left + 1e-9);
+  const qty = item.base_unit === 'piece' ? Math.floor(rest.left * 2 + 1e-9) / 2 : Math.floor(rest.left + 1e-9);
   return qty > 0 ? readableQuantity(qty, item.base_unit) : null;
 }
 
@@ -1390,6 +1672,7 @@ export async function completeList(
               note: i.note,
               lineKey: i.line_key,
               recurringItemId: i.recurring_item_id,
+              purchaseInfo: readPurchaseInfo(i.purchase_info),
             },
             position++,
           );

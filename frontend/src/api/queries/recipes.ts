@@ -14,6 +14,7 @@ import type {
 } from '@shared/api-types';
 import { api } from '@/api/client';
 import { qk } from '@/api/queryKeys';
+import { invalidateDeals } from './deals';
 
 /**
  * Hooks du module recettes.
@@ -90,13 +91,15 @@ export function useRecipe(id: string | null | undefined, servings?: number | nul
   });
 }
 
-/** Invalide tout ce qui affiche des recettes (listes, fiches, semaines, statistiques). */
+/** Invalide tout ce qui affiche des recettes (listes, fiches, semaines, statistiques, bons plans). */
 export function invalidateRecipeViews(qc: QueryClient, id?: string) {
   void qc.invalidateQueries({ queryKey: qk.recipes() });
   if (id) void qc.invalidateQueries({ queryKey: qk.recipe(id) });
   else void qc.invalidateQueries({ queryKey: ['recipe'] });
   void qc.invalidateQueries({ queryKey: ['week'] });
   void qc.invalidateQueries({ queryKey: qk.weeks() });
+  // Les économies grâce aux promotions dépendent des ingrédients et des liens produits.
+  invalidateDeals(qc);
 }
 
 /** Met à jour en place une recette dans toutes les listes en cache (favori, photo…). */
@@ -209,7 +212,7 @@ export function useParseRecipe() {
   });
 }
 
-/** POST /recipes/suggest → idées de Gemini (brouillons, 503 sans IA). */
+/** POST /recipes/suggest → idées de Gemini (brouillons, 503 sans IA ; `usePromos` : avec les promotions de la semaine). */
 export function useSuggestRecipes() {
   return useMutation({
     mutationFn: (body: SuggestRecipesRequest = {}) => api.post<RecipeDraft[]>('/recipes/suggest', body),

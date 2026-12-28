@@ -4,8 +4,10 @@ import type { Db, Queryable } from '../../db/pool';
 import { addDays, daysBetween, isoWeekday, todayParis } from '../../lib/dates';
 import { conflict, HttpError, notFound } from '../../lib/errors';
 import { logEvent } from '../../lib/events';
+import { formatEurosFr } from '../../domain/budget';
 import { getGemini, type GeminiClient } from '../../services/gemini';
 import { buildHouseholdContext, contextToPrompt } from '../../services/gemini/context';
+import { computeRecipePromoSavings, offerPromptLine, promptOffers, type PromoAnalysis } from '../catalog/deals';
 import { parseRecipeDraft } from '../recipes/draft';
 import { generateRecipeImage } from '../recipes/images';
 import { exclusionsFor, isCompatible, normName } from '../recipes/ingredients';
@@ -50,6 +52,10 @@ import type { GenerateWeekParsed } from './schemas';
  *    ni régime enfreint chez les présents, pas de doublon, type de plat adapté, nouvelles
  *    recettes limitées). Les repas refusés ou absents sont complétés par l'heuristique.
  * 3. Sans Gemini ou en cas d'échec : heuristique déterministe (heuristic.ts).
+ * Mode économies (`economy`, défaut `settings.economyMode`) : l'heuristique privilégie le coût par
+ * portion et les recettes dont des ingrédients sont en promotion ; le prompt Gemini reçoit les
+ * promotions de la semaine et la consigne de minimiser le coût. Échéance Gemini : 60 s (repli
+ * heuristique avant le délai de nginx).
  */
 
 const NBSP = '\u00a0';
@@ -59,6 +65,12 @@ export const RUSHED_RATE = 0.3;
 /** Réduction du temps disponible les jours souvent sautés. */
 export const RUSHED_TIME_FACTOR = 0.7;
 const MAX_PROMPT_RECIPES = 150;
+/** Échéance de l'appel Gemini de la génération (réessais compris) : le repli répond avant nginx (120 s). */
+export const WEEK_GEMINI_DEADLINE_MS = 60_000;
+/** Planning d'une semaine à venir : une promotion compte si elle court encore N jours avant le lundi (courses). */
+export const PROMO_SHOPPING_LEAD_DAYS = 2;
+/** Promotions listées dans le prompt du mode économies. */
+const MAX_PROMPT_PROMOS = 40;
 
 // =============================================================================
 // Tâches de fond (photos et rapprochements des nouvelles recettes)
@@ -116,6 +128,8 @@ export interface PlanningData {
   skipStats: SkipStat[];
   expiring: ExpiringPantryRow[];
   budgetCents: number | null;
+  /** Promotions de la semaine et économies par recette (portions de la recette). */
+  promo: PromoAnalysis;
 }
 
 export function isRushed(stats: readonly SkipStat[], date: IsoDate, slot: MealSlot): boolean {
@@ -123,7 +137,12 @@ export function isRushed(stats: readonly SkipStat[], date: IsoDate, slot: MealSl
   return !!s && s.planned >= RUSHED_MIN_PLANNED && s.skipped / s.planned >= RUSHED_RATE;
 }
 
-export function toPlannerRecipe(r: RecipeSummary, keys: string[], kcal?: number | null): PlannerRecipe {
+export function toPlannerRecipe(
+  r: RecipeSummary,
+  keys: string[],
+  kcal?: number | null,
+  promo?: { perServingCents: number; items: { name: string }[] } | null,
+): PlannerRecipe {
   return {
     id: r.id,
     title: r.title,
@@ -141,6 +160,8 @@ export function toPlannerRecipe(r: RecipeSummary, keys: string[], kcal?: number 
     timesCooked: r.timesCooked,
     ingredientKeys: keys,
     kcalPerServing: kcal ?? null,
+    promoSavingsPerServingCents: promo?.perServingCents ?? 0,
+    promoItems: promo?.items.map((i) => i.name) ?? [],
   };
 }
 
@@ -149,7 +170,7 @@ export async function loadPlanningData(db: Queryable, householdId: Uuid, build: 
   const start = build.week.start_date;
   const recipes = await listRecipes(db, householdId, {});
   const ids = recipes.map((r) => r.id);
-  const [keys, kcalRows, near, skipRows, expiring] = await Promise.all([
+  const [keys, kcalRows, near, skipRows, expiring, promo] = await Promise.all([
     loadIngredientKeys(db, ids),
     ids.length
       ? db.many<{ id: Uuid; kcal: number | null }>(
@@ -177,9 +198,16 @@ export async function loadPlanningData(db: Queryable, householdId: Uuid, build: 
       [householdId, today],
     ),
     loadExpiringItems(db, householdId, today),
+    // Promotions actives aujourd'hui et qui courent encore à l'approche de la semaine (courses la veille ou l'avant-veille).
+    computeRecipePromoSavings(
+      db,
+      householdId,
+      recipes.map((r) => ({ id: r.id, servings: r.servings })),
+      { validUntil: start > today ? addDays(start, -PROMO_SHOPPING_LEAD_DAYS) : undefined },
+    ),
   ]);
   const kcal = new Map(kcalRows.filter((r) => r.kcal != null).map((r) => [r.id, Number(r.kcal)]));
-  const plannerRecipes = recipes.map((r) => toPlannerRecipe(r, keys.get(r.id) ?? [], kcal.get(r.id)));
+  const plannerRecipes = recipes.map((r) => toPlannerRecipe(r, keys.get(r.id) ?? [], kcal.get(r.id), promo.savings.get(r.id)));
 
   // Dernière utilisation la plus proche de la semaine (avant ou après), repas non sautés.
   const recentUse: Record<Uuid, IsoDate> = {};
@@ -211,6 +239,7 @@ export async function loadPlanningData(db: Queryable, householdId: Uuid, build: 
     skipStats: skipRows.map((s) => ({ isoWeekday: s.wd, slot: s.slot, planned: s.planned, skipped: s.skipped })),
     expiring,
     budgetCents: build.week.budget_cents ?? build.household.weekly_budget_cents ?? null,
+    promo,
   };
 }
 
@@ -456,6 +485,37 @@ export interface GenerateOptions {
   log?: FastifyBaseLogger;
   mediaDir?: string;
   today?: IsoDate;
+  /** Échéance de l'appel Gemini (défaut WEEK_GEMINI_DEADLINE_MS). */
+  geminiDeadlineMs?: number;
+}
+
+/**
+ * Phrase des économies du menu : « 3 recettes profitent des promos : −4,20 €. » (mode économies : une
+ * phrase même sans promotion utilisée, préfixée « Mode économies » si `prefix` — notes de Gemini).
+ */
+export function promoSavingsNote(
+  meals: { recipeId: Uuid | null; servings: number }[],
+  byId: Map<Uuid, PlannerRecipe>,
+  economy: boolean,
+  prefix = economy,
+): string {
+  let total = 0;
+  const ids = new Set<Uuid>();
+  for (const m of meals) {
+    const r = m.recipeId ? byId.get(m.recipeId) : undefined;
+    const save = Math.max(0, r?.promoSavingsPerServingCents ?? 0) * Math.max(1, m.servings);
+    if (!r || save < 1) continue;
+    total += save;
+    ids.add(r.id);
+  }
+  const lead = prefix ? `Mode économies${NBSP}: ` : '';
+  if (!ids.size) {
+    if (!economy) return '';
+    const text = 'aucune de vos recettes ne profite des promotions de cette semaine, les plats les moins chers par portion ont été privilégiés.';
+    return prefix ? `${lead}${text}` : `${text.charAt(0).toLocaleUpperCase('fr-FR')}${text.slice(1)}`;
+  }
+  const n = ids.size;
+  return `${lead}${n} recette${n > 1 ? 's profitent' : ' profite'} des promos${NBSP}: −${formatEurosFr(Math.round(total))}.`;
 }
 
 export async function generateWeek(db: Db, householdId: Uuid, userId: Uuid | null, date: IsoDate, body: GenerateWeekParsed, opts: GenerateOptions = {}): Promise<WeekDetail> {
@@ -497,6 +557,7 @@ export async function generateWeek(db: Db, householdId: Uuid, userId: Uuid | nul
   const settings = household.settings ?? {};
   const newRecipesMax = Math.max(0, Math.min(7, body.newRecipesMax ?? settings.newRecipesPerWeek ?? 1));
   const plannedLeftovers = settings.plannedLeftovers === true;
+  const economy = body.economy ?? settings.economyMode === true;
 
   let generatedBy: 'gemini' | 'heuristic' = 'heuristic';
   let geminiNotes = '';
@@ -542,6 +603,8 @@ export async function generateWeek(db: Db, householdId: Uuid, userId: Uuid | nul
         expiring: data.expiring.map((e) => ({ label: e.label, expiryDate: e.expiryDate })),
         history: data.history.map((h) => ({ date: h.date, slot: h.slot, title: h.title, status: h.status, reason: h.reason })),
         skipStats: data.skipStats,
+        economy,
+        promos: economy ? promoLinesFor(data, promptRecipes) : [],
       });
       const plan = await gemini.generateJson<GeminiWeekPlan>({
         label: 'week.generate',
@@ -550,7 +613,8 @@ export async function generateWeek(db: Db, householdId: Uuid, userId: Uuid | nul
         schema: weekResponseSchema(newRecipesMax > 0),
         validate: parseWeekResponse,
         temperature: 0.8,
-        timeoutMs: 120_000,
+        timeoutMs: opts.geminiDeadlineMs ?? WEEK_GEMINI_DEADLINE_MS,
+        deadlineMs: opts.geminiDeadlineMs ?? WEEK_GEMINI_DEADLINE_MS,
       });
       review = reviewGeminiPlan(plan, {
         slots,
@@ -588,8 +652,9 @@ export async function generateWeek(db: Db, householdId: Uuid, userId: Uuid | nul
   let heuristicAssignments: HeuristicAssignment[] = [];
   let heuristicNotes = '';
   if (remaining.length) {
-    // Régénération : la recette actuelle de chaque repas est pénalisée et une graine de variation
-    // départage les recettes proches : un autre menu à chaque clic quand c'est possible.
+    // Régénération : les recettes actuellement prévues sur ces repas comptent comme « utilisées
+    // cette semaine » pour que le nouveau menu soit différent (sans les interdire : si les recettes
+    // manquent, elles peuvent revenir plutôt que de laisser des repas vides).
     const previousRecipeByMeal: Record<Uuid, Uuid> = {};
     for (const t of targets) if (t.recipe_id) previousRecipeByMeal[t.id] = t.recipe_id;
     const regenerating = Object.keys(previousRecipeByMeal).length > 0;
@@ -606,6 +671,7 @@ export async function generateWeek(db: Db, householdId: Uuid, userId: Uuid | nul
       budgetRemainingCents: budgetRemaining == null ? null : budgetRemaining - acceptedCost,
       expiring: expiringLeft,
       plannedLeftovers,
+      economy,
     });
     heuristicAssignments = h.assignments;
     heuristicNotes = h.notes;
@@ -628,6 +694,18 @@ export async function generateWeek(db: Db, householdId: Uuid, userId: Uuid | nul
   } else {
     notes = [fallbackNote, heuristicNotes].filter(Boolean).join(' ');
   }
+  const servingsOf = (mealId: Uuid) => slots.find((x) => x.mealId === mealId)?.servings ?? 1;
+  const savingsNote = promoSavingsNote(
+    [
+      ...accepted.filter((a) => a.kind === 'recipe' && a.recipeId).map((a) => ({ recipeId: a.recipeId, servings: servingsOf(a.mealId) })),
+      ...heuristicAssignments.filter((a) => a.kind === 'recipe' && a.recipeId).map((a) => ({ recipeId: a.recipeId, servings: servingsOf(a.mealId) })),
+    ],
+    data.plannerById,
+    economy,
+    // Notes de l'heuristique : elles annoncent déjà le mode économies.
+    economy && generatedBy === 'gemini',
+  );
+  if (savingsNote) notes = [notes, savingsNote].filter(Boolean).join(' ');
 
   // Écriture : nouvelles recettes puis repas, en une transaction.
   const newDrafts = review?.newDrafts ?? [];
@@ -683,6 +761,7 @@ export async function generateWeek(db: Db, householdId: Uuid, userId: Uuid | nul
       corrected: review?.rejectedMealIds.length ?? 0,
       newRecipes: createdRecipes.map((r) => r.title),
       instructions: body.instructions || null,
+      economy,
     },
   });
 
@@ -711,5 +790,29 @@ export function buildPromptRecipes(data: PlanningData): PromptRecipe[] {
       b.timesCooked - a.timesCooked ||
       a.title.localeCompare(b.title, 'fr'),
   );
-  return sorted.slice(0, MAX_PROMPT_RECIPES).map((r, i) => ({ code: `R${i + 1}`, recipe: r, kcalPerServing: data.kcal.get(r.id) ?? null }));
+  return sorted.slice(0, MAX_PROMPT_RECIPES).map((r, i) => {
+    const promo = data.plannerById.get(r.id);
+    const perServing = promo?.promoSavingsPerServingCents ?? 0;
+    return {
+      code: `R${i + 1}`,
+      recipe: r,
+      kcalPerServing: data.kcal.get(r.id) ?? null,
+      promo: perServing > 0 ? { perServingCents: perServing, items: promo?.promoItems ?? [] } : null,
+    };
+  });
+}
+
+/** Promotions de la semaine pour le prompt (mode économies) : libellé, prix, remise, fin, recettes concernées (codes R…). */
+export function promoLinesFor(data: PlanningData, promptRecipes: PromptRecipe[]): string[] {
+  const codeById = new Map(promptRecipes.map((p) => [p.recipe.id, p.code]));
+  const codesByOffer = new Map<number, string[]>();
+  for (const [recipeId, s] of data.promo.savings) {
+    const code = codeById.get(recipeId);
+    if (!code) continue;
+    for (const item of s.items) codesByOffer.set(item.offer.product.id, [...(codesByOffer.get(item.offer.product.id) ?? []), code]);
+  }
+  return promptOffers(data.promo, MAX_PROMPT_PROMOS).map((o) => {
+    const codes = codesByOffer.get(o.product.id);
+    return offerPromptLine(o, codes?.length ? `recettes ${codes.slice(0, 6).join(', ')}` : undefined);
+  });
 }

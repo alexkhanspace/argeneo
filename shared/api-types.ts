@@ -230,6 +230,8 @@ export interface HouseholdSettings {
   autoRecipeImages?: boolean;
   /** Consignes libres permanentes données à Gemini. */
   plannerInstructions?: string;
+  /** Mode économies par défaut pour la génération du menu (GenerateWeekRequest.economy). */
+  economyMode?: boolean;
 }
 
 export interface HouseholdDto {
@@ -484,6 +486,83 @@ export interface ProductDetail extends ProductSummary {
   offEligible?: boolean;
 }
 
+// --- Bons plans (GET /api/deals) -------------------------------------------------
+
+/** Recette du foyer qui profite d'une promotion. */
+export interface DealRecipeUse {
+  recipeId: Uuid;
+  title: string;
+  emoji: string | null;
+  /** Ingrédient de la recette remplacé par le produit en promotion (« crème fraîche »). */
+  ingredientName: string;
+  /** Économie si la recette est cuisinée une fois cette semaine (`DealsResponse.servings` portions), centimes. */
+  savingsCents: number;
+}
+
+/** Promotion alimentaire active utile en cuisine. */
+export interface DealPromo {
+  /** Produit en promotion (`promo` renseigné, offre retenue du foyer). */
+  product: ProductSummary;
+  /** Prix habituel du produit (hors promotion), centimes. */
+  regularPriceCents: number;
+  /** Prix payé avec la promotion (net du montant crédité sur la carte pour `loyalty`), centimes. */
+  dealPriceCents: number;
+  /** Remise effective en % (arrondie à l'unité). */
+  discountPct: number;
+  /** Ingrédient de base de la cuisine (beurre, œufs, crème, pâtes, viande…). */
+  staple: boolean;
+  /** Clés d'ingrédients du foyer auxquelles ce produit correspond (produit équivalent). */
+  ingredientKeys: string[];
+  /** Recettes du foyer qui l'utilisent, meilleure économie d'abord (5 au plus). */
+  recipes: DealRecipeUse[];
+  /** Meilleure économie sur une recette de la semaine (0 si aucune recette ne l'utilise), centimes. */
+  savingsCents: number;
+  /** Intérêt (tri décroissant) : remise, usage dans les recettes du foyer, ingrédient de base. */
+  score: number;
+  /** Explication en français (« −30 % jusqu'au 10 janvier · pour Lasagnes bolognaise (−0,85 €) »). */
+  reason: string;
+}
+
+/** Ingrédient d'une recette en promotion cette semaine. */
+export interface DealIngredient {
+  ingredientKey: string;
+  name: string;
+  productId: number;
+  productLabel: string;
+  discountPct: number;
+  endsOn: IsoDate | null;
+  savingsCents: number;
+}
+
+/** Recette du foyer classée par économie grâce aux promotions de la semaine. */
+export interface DealRecipe {
+  recipe: RecipeSummary;
+  /** Portions chiffrées (`DealsResponse.servings`). */
+  servings: number;
+  /** Coût au prix habituel (sans promotion) pour `servings` portions, null si non chiffrable. */
+  normalCostCents: number | null;
+  /** Coût en profitant des promotions de la semaine. */
+  dealCostCents: number | null;
+  /** normalCostCents − dealCostCents (≥ 0). */
+  savingsCents: number;
+  normalCostPerServingCents: number | null;
+  dealCostPerServingCents: number | null;
+  /** Ingrédients en promotion (meilleure économie d'abord). */
+  promoIngredients: DealIngredient[];
+}
+
+export interface DealsResponse {
+  today: IsoDate;
+  /** Portions retenues pour chiffrer (portions habituelles d'un repas : Σ des facteurs des personnes actives). */
+  servings: number;
+  /** Promotions alimentaires actives retenues (avant la limite). */
+  totalPromos: number;
+  /** Bons plans, plus intéressants d'abord (`limit` au plus). */
+  promos: DealPromo[];
+  /** Recettes du foyer compatibles (allergies, régimes) : économie décroissante, puis coût par portion. */
+  recipes: DealRecipe[];
+}
+
 export interface UpdateProductRequest {
   packQty?: number | null;
   packUnit?: BaseUnit | null;
@@ -736,6 +815,8 @@ export interface ParseRecipeRequest {
 export interface SuggestRecipesRequest {
   count?: number; // défaut 3
   instructions?: string;
+  /** Idées qui utilisent les promotions alimentaires de la semaine (dites dans `assumptions`). */
+  usePromos?: boolean;
 }
 
 export interface IngredientMatchCandidate {
@@ -845,6 +926,11 @@ export interface GenerateWeekRequest {
   newRecipesMax?: number;
   /** false : planification heuristique sans Gemini (défaut true). */
   useAi?: boolean;
+  /**
+   * Mode économies : coût par portion bas et recettes profitant des promotions de la semaine
+   * (défaut : réglage du foyer `settings.economyMode`, sinon false).
+   */
+  economy?: boolean;
 }
 
 export interface UpdateWeekRequest {
@@ -863,6 +949,11 @@ export interface UpdateMealRequest {
   note?: string | null;
   /** Repas « restes » : repas d'origine (même semaine, plus tôt) ; absent = repas précédent deviné, null = aucun. */
   leftoversOfMealId?: Uuid | null;
+  /**
+   * « Replanifier ce repas » : 'planned' rouvre un repas cuisiné ou non cuisiné (statut remis à
+   * « prévu », date de cuisson / raison effacées). Avec `recipeId: null`, il redevient « à planifier ».
+   */
+  status?: 'planned';
 }
 
 export type SwapMode = 'other' | 'cheaper' | 'faster' | 'healthier' | 'use_expiring';
@@ -971,6 +1062,28 @@ export interface ShoppingItemDto {
   /** Article récurrent à l'origine de la ligne (source 'recurring'). */
   recurringItemId?: Uuid | null;
   createdAt?: IsoDateTime;
+  /**
+   * Lignes « menu » : valeur (centimes) de ce qui restera après les repas de la semaine (paquets ×
+   * contenance − besoin, au prix payé), rangé au placard à la fin des courses ; 0 s'il ne reste rien,
+   * absent si l'achat ou le besoin n'est pas chiffrable.
+   */
+  leftoverCents?: number;
+  /** Reste lisible (« 1,9 kg restera au placard »), absent s'il ne reste rien. */
+  leftoverText?: string;
+  /**
+   * Liste active, ligne « menu » non cochée : produit ÉQUIVALENT en promotion active qui couvre le même
+   * besoin pour moins cher en caisse (POST /shopping/items/:id/adopt-promo pour l'adopter) ; absent sinon.
+   */
+  promoAlternative?: ShoppingPromoAlternative | null;
+}
+
+/** Produit équivalent en promotion, moins cher en caisse pour le besoin de la ligne. */
+export interface ShoppingPromoAlternative {
+  product: ProductSummary;
+  /** Économie en caisse pour le besoin de la ligne (centimes, > 0). */
+  savingCents: number;
+  /** « Remise immédiate de 34 % en caisse jusqu'au 3 janv. : 1 paquet pour 2,10 € au lieu de 3,29 €. » */
+  reason: string;
 }
 
 export interface ShoppingListSummary {
@@ -1023,6 +1136,12 @@ export interface ShoppingListDetail extends ShoppingListSummary {
   /** Semaine de menu liée : coût estimé des repas (centimes), null si inconnu. */
   weekEstimatedCostCents?: number | null;
   lastGeneration?: ShoppingGenerationInfo | null;
+  /** Valeur totale des restes après les repas (somme des `leftoverCents`), rangés au placard à la fin des courses. */
+  leftoverEstimatedCents?: number;
+  /** Liste active : économies déjà comprises dans le total grâce aux promotions (baisse de prix, remise immédiate). */
+  promoSavingsCents?: number;
+  /** Liste active : économies possibles en adoptant les alternatives en promotion (somme des `savingCents`). */
+  possibleSavingsCents?: number;
   /** Réponse de POST /complete uniquement. */
   completion?: { expenseId: Uuid | null; pantryItemsCreated: number; carriedOver: number };
 }
@@ -1043,6 +1162,17 @@ export interface AddShoppingItemRequest {
   source?: ShoppingItemSource;
   rayon?: RayonCode;
   isFood?: boolean;
+  /**
+   * Identifiant de l'opération côté client (file hors ligne, 1–100 caractères) : un second envoi avec
+   * le même identifiant sur la même liste n'ajoute rien et renvoie l'article déjà ajouté (`200`).
+   */
+  clientOpId?: string;
+}
+
+/** POST /shopping/items/:id/adopt-promo (corps facultatif). */
+export interface AdoptPromoRequest {
+  /** Produit en promotion à adopter (celui de `promoAlternative` par défaut). */
+  productId?: number;
 }
 
 export interface UpdateShoppingItemRequest {

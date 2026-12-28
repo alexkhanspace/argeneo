@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState, type ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
-import { BookOpen, ChevronDown, Mic, PenLine, Plus, Sparkles } from 'lucide-react';
+import { BookOpen, ChevronDown, Mic, PenLine, Plus, Sparkles, Tag } from 'lucide-react';
 import { errorMessage } from '@/api/client';
 import { useAuthStatus } from '@/api/queries/auth';
 import { useParseRecipe, useStarterPack } from '@/api/queries/recipes';
@@ -12,11 +12,12 @@ import { DICTATION_EXAMPLES } from './constants';
 import type { RecipeEditorLocationState } from './draft';
 import { SuggestionsDialog } from './SuggestionsDialog';
 
-export type AddRecipeAction = 'dictate' | 'manual' | 'ideas' | 'starter';
+export type AddRecipeAction = 'dictate' | 'manual' | 'ideas' | 'promoIdeas' | 'starter';
 
 /**
  * Parcours d'ajout de recettes partagés par la page et ses états vides :
- * dictée (→ éditeur pré-rempli), saisie à la main, idées de Gemini, pack de démarrage.
+ * dictée (→ éditeur pré-rempli), saisie à la main, idées de Gemini (avec ou sans les promos de la semaine),
+ * pack de démarrage.
  *   const flows = useAddRecipeFlows();  flows.start('dictate');  …  {flows.dialogs}
  */
 export function useAddRecipeFlows() {
@@ -28,6 +29,8 @@ export function useAddRecipeFlows() {
   const aiReady = status.data?.geminiConfigured ?? false;
   const [dictating, setDictating] = useState(false);
   const [ideas, setIdeas] = useState(false);
+  // Mode gardé à la fermeture (le titre ne change pas pendant l'animation de sortie).
+  const [ideasWithPromos, setIdeasWithPromos] = useState(false);
 
   const runStarterPack = useCallback(async () => {
     const ok = await confirm({
@@ -56,7 +59,10 @@ export function useAddRecipeFlows() {
   const start = useCallback(
     (action: AddRecipeAction) => {
       if (action === 'dictate') setDictating(true);
-      else if (action === 'ideas') setIdeas(true);
+      else if (action === 'ideas' || action === 'promoIdeas') {
+        setIdeasWithPromos(action === 'promoIdeas');
+        setIdeas(true);
+      }
       else if (action === 'manual') navigate('/recettes/nouvelle');
       else void runStarterPack();
     },
@@ -69,6 +75,7 @@ export function useAddRecipeFlows() {
       { label: 'Saisir à la main', icon: <PenLine />, onSelect: () => start('manual') },
       'separator',
       { label: 'Idées de Gemini', icon: <Sparkles />, onSelect: () => start('ideas') },
+      { label: 'Idées avec les promos', icon: <Tag />, onSelect: () => start('promoIdeas') },
       { label: 'Pack de démarrage', icon: <BookOpen />, onSelect: () => start('starter') },
     ],
     [start],
@@ -94,7 +101,7 @@ export function useAddRecipeFlows() {
           navigate('/recettes/nouvelle', { state });
         }}
       />
-      <SuggestionsDialog open={ideas} onClose={() => setIdeas(false)} />
+      <SuggestionsDialog open={ideas} promos={ideasWithPromos} onClose={() => setIdeas(false)} />
     </>
   );
 

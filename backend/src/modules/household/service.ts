@@ -97,6 +97,7 @@ const settingsShape = {
     })
     .nullable(),
   autoRecipeImages: bool().nullable(),
+  economyMode: bool().nullable(),
   plannerInstructions: z
     .string({ invalid_type_error: 'texte attendu' })
     .trim()

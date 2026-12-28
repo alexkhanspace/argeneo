@@ -3,11 +3,14 @@ import { AnimatePresence, motion } from 'motion/react';
 import { CalendarCheck2, RefreshCw, Sparkles, Wand2 } from 'lucide-react';
 import type { BudgetAdvice, HouseholdSettings, Uuid, WeekDetail } from '@shared/api-types';
 import { ApiError, errorMessage } from '@/api/client';
+import { useDeals } from '@/api/queries/deals';
 import { useGenerateWeek } from '@/api/queries/weeks';
 import { Badge, BudgetGauge, Button, Chip, Dialog, Field, Input, NumberStepper, SegmentedControl, Switch, Textarea } from '@/components/ui';
 import { cn } from '@/lib/cn';
 import { formatEuros, formatWeekRange, NBSP, plural, todayIso } from '@/lib/format';
-import { allMeals, INSTRUCTION_EXAMPLES, isToPlan, splitNotes, weekSlots, weekStats } from './meta';
+import { savingRecipes } from '@/features/deals/format';
+import { allMeals, INSTRUCTION_EXAMPLES, isToPlan, promoSavingsNote, splitNotes, weekSlots, weekStats } from './meta';
+import { promoCutoff } from './promo';
 
 export interface GenerateDialogProps {
   open: boolean;
@@ -33,6 +36,10 @@ export function GenerateDialog(props: GenerateDialogProps) {
   const [result, setResult] = useState<WeekDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [aiRequested, setAiRequested] = useState(false);
+  const [economyRequested, setEconomyRequested] = useState(false);
+  // Semaine avant la génération : la page reçoit aussitôt la nouvelle version (cache), il faut
+  // comparer avec l'ancienne pour compter les repas changés.
+  const [before, setBefore] = useState<WeekDetail | null>(null);
   const close = () => {
     if (step === 'running') return;
     props.onClose();
@@ -45,8 +52,10 @@ export function GenerateDialog(props: GenerateDialogProps) {
       {step === 'form' && (
         <GenerateForm
           {...props}
-          onStart={(ai) => {
+          onStart={(ai, economy) => {
+            setBefore(props.week);
             setAiRequested(ai);
+            setEconomyRequested(economy);
             setStep('running');
           }}
           onDone={(week) => {
@@ -59,8 +68,10 @@ export function GenerateDialog(props: GenerateDialogProps) {
           }}
         />
       )}
-      {step === 'running' && <CookingAnimation ai={aiRequested} />}
-      {step === 'done' && result && <GenerationResult week={result} previous={props.week} advice={props.advice} onClose={props.onClose} aiRequested={aiRequested} />}
+      {step === 'running' && <CookingAnimation ai={aiRequested} economy={economyRequested} />}
+      {step === 'done' && result && (
+        <GenerationResult week={result} previous={before ?? props.week} advice={props.advice} onClose={props.onClose} aiRequested={aiRequested} economyRequested={economyRequested} />
+      )}
       {step === 'error' && (
         <div className="flex flex-col gap-5">
           <p className="rounded-2xl bg-danger-soft p-4 text-[15px] text-danger-ink" role="alert">
@@ -81,7 +92,7 @@ export function GenerateDialog(props: GenerateDialogProps) {
 }
 
 interface FormProps extends GenerateDialogProps {
-  onStart: (ai: boolean) => void;
+  onStart: (ai: boolean, economy: boolean) => void;
   onDone: (week: WeekDetail) => void;
   onError: (message: string) => void;
 }
@@ -105,6 +116,11 @@ function GenerateForm({ week, settings, householdBudgetCents, aiConfigured, advi
   const [newMax, setNewMax] = useState(Math.min(7, Math.max(0, settings?.newRecipesPerWeek ?? 1)));
   const [keepLocked, setKeepLocked] = useState(true);
   const [useAi, setUseAi] = useState(aiConfigured);
+  // Mode économies : prérempli avec le réglage du foyer (Réglages > Mode économies par défaut).
+  const [economy, setEconomy] = useState(settings?.economyMode === true);
+  const deals = useDeals();
+  const cutoff = promoCutoff(week.startDate, today);
+  const promoRecipeCount = savingRecipes(deals.data).filter((r) => r.promoIngredients.some((i) => !i.endsOn || i.endsOn >= cutoff)).length;
 
   const slots = useMemo(() => new Set(weekSlots(week)), [week]);
   const upcoming = useMemo(() => allMeals(week).filter((m) => slots.has(m.slot) && m.status === 'planned' && m.date >= today), [week, slots, today]);
@@ -130,7 +146,7 @@ function GenerateForm({ week, settings, householdBudgetCents, aiConfigured, advi
       setBudgetError('Indiquez un montant entre 0 et 10 000 €.');
       return;
     }
-    onStart(aiConfigured && useAi);
+    onStart(aiConfigured && useAi, economy);
     const started = Date.now();
     try {
       const res = await generate.mutateAsync({
@@ -141,6 +157,7 @@ function GenerateForm({ week, settings, householdBudgetCents, aiConfigured, advi
           keepLocked,
           newRecipesMax: newMax,
           useAi: aiConfigured ? useAi : false,
+          economy,
           mealIds: scope === 'empty' && showScope ? emptyIds : undefined,
         },
       });
@@ -203,6 +220,29 @@ function GenerateForm({ week, settings, householdBudgetCents, aiConfigured, advi
         </Field>
       </div>
 
+      <div className={cn('rounded-2xl border p-4 transition-colors duration-200', economy ? 'border-basil/30 bg-basil-soft' : 'border-line/70 bg-surface')}>
+        <Switch
+          checked={economy}
+          onChange={setEconomy}
+          label={
+            <span className="inline-flex items-center gap-1.5">
+              Mode économies <span aria-hidden="true">💰</span>
+            </span>
+          }
+          description={
+            <>
+              Kourses privilégie les plats les moins chers par portion et les recettes qui profitent des promotions Leclerc de la semaine, sans oublier la variété ni les
+              allergies.
+              {promoRecipeCount > 0 && (
+                <span className="mt-1 block font-semibold text-basil-ink">
+                  🏷️ {promoRecipeCount} {plural(promoRecipeCount, 'de vos recettes profite', 'de vos recettes profitent')} des promos cette semaine.
+                </span>
+              )}
+            </>
+          }
+        />
+      </div>
+
       <div className="flex flex-col gap-3 rounded-2xl bg-surface-2 p-4">
         <Switch
           checked={keepLocked}
@@ -240,11 +280,14 @@ function GenerateForm({ week, settings, householdBudgetCents, aiConfigured, advi
 
 const STEPS_AI = ['On relit vos recettes préférées…', 'On vérifie les allergies et les régimes…', 'On demande des idées à l’assistant…', 'On équilibre le budget…', 'On dresse la table…'];
 const STEPS_LOCAL = ['On relit vos recettes préférées…', 'On vérifie les allergies et les régimes…', 'On évite les répétitions…', 'On équilibre le budget…', 'On dresse la table…'];
+/** Étape « promos » insérée avant l'équilibre du budget en mode économies. */
+const STEP_PROMOS = 'On épluche les promos de la semaine…';
 const INGREDIENTS = ['🥕', '🍅', '🧄', '🧀', '🥦', '🍗', '🌿', '🍋', '🥔', '🧅'];
 
 /** Animation « marmite » pendant la génération. */
-function CookingAnimation({ ai }: { ai: boolean }) {
-  const steps = ai ? STEPS_AI : STEPS_LOCAL;
+function CookingAnimation({ ai, economy }: { ai: boolean; economy: boolean }) {
+  const base = ai ? STEPS_AI : STEPS_LOCAL;
+  const steps = economy ? [...base.slice(0, 3), STEP_PROMOS, ...base.slice(3)] : base;
   const [i, setI] = useState(0);
   useEffect(() => {
     const t = window.setInterval(() => setI((n) => Math.min(n + 1, steps.length - 1)), 1100);
@@ -286,7 +329,6 @@ function CookingAnimation({ ai }: { ai: boolean }) {
   );
 }
 
-/** Résultat : méthode, repas remplis, coût estimé, notes de génération. */
 /** Nombre de repas dont le contenu a changé entre deux versions de la semaine. */
 function countChangedMeals(before: WeekDetail, after: WeekDetail): { changed: number; hadMenu: boolean } {
   const prev = new Map(before.days.flatMap((d) => d.meals).map((m) => [m.id, m]));
@@ -300,22 +342,45 @@ function countChangedMeals(before: WeekDetail, after: WeekDetail): { changed: nu
   return { changed, hadMenu };
 }
 
+/** Économies réalisées grâce aux promos (phrase des notes de génération), montant mis en avant. */
+export function PromoSavingsCallout({ note, amount, className }: { note: string; amount: string | null; className?: string }) {
+  return (
+    <div className={cn('flex items-center gap-3 rounded-2xl border border-basil/25 bg-basil-soft p-3.5 text-basil-ink', className)} role="status">
+      <span className="inline-flex size-11 shrink-0 items-center justify-center rounded-2xl bg-surface text-[22px] shadow-soft" aria-hidden="true">
+        {amount ? '💰' : '🧮'}
+      </span>
+      <div className="min-w-0 flex-1">
+        {amount && (
+          <div className="flex flex-wrap items-baseline gap-x-2">
+            <span className="tabular font-display text-[24px] leading-none font-semibold">{amount}</span>
+            <span className="text-[13px] font-semibold">grâce aux promos de la semaine</span>
+          </div>
+        )}
+        <p className={cn('text-[13px] leading-snug', amount && 'mt-1 opacity-90')}>{note}</p>
+      </div>
+    </div>
+  );
+}
+
+/** Résultat : méthode, repas remplis, coût estimé, économies grâce aux promos, notes de génération. */
 function GenerationResult({
   week,
   previous,
   advice,
   onClose,
   aiRequested,
+  economyRequested,
 }: {
   week: WeekDetail;
   previous: WeekDetail;
   advice: BudgetAdvice | undefined;
   onClose: () => void;
   aiRequested: boolean;
+  economyRequested: boolean;
 }) {
   const stats = weekStats(week);
   const diff = countChangedMeals(previous, week);
-  const notes = splitNotes(week.generationNotes);
+  const { note: savingsNote, amount: savingsAmount, rest: notes } = promoSavingsNote(splitNotes(week.generationNotes));
   return (
     <div className="flex flex-col gap-5">
       <div className="flex flex-wrap items-center gap-2">
@@ -331,6 +396,11 @@ function GenerationResult({
         <Badge tone="basil" icon={<CalendarCheck2 />} size="md">
           {stats.planned}/{stats.total} repas planifiés
         </Badge>
+        {economyRequested && (
+          <Badge tone="basil" variant="solid" icon="💰" size="md">
+            Mode économies
+          </Badge>
+        )}
         {diff.hadMenu && diff.changed > 0 && (
           <Badge tone="tomato" icon="🔄" size="md">
             {diff.changed} {diff.changed > 1 ? 'repas changés' : 'repas changé'}
@@ -350,6 +420,7 @@ function GenerationResult({
       <div className="flex justify-center rounded-3xl bg-surface-2 py-4">
         <BudgetGauge label="Estimé" valueCents={week.estimatedCostCents ?? 0} budgetCents={week.budgetCents} markerCents={advice?.recommendedCents ?? null} size="sm" />
       </div>
+      {savingsNote && <PromoSavingsCallout note={savingsNote} amount={savingsAmount} />}
       {notes.length > 0 && (
         <div>
           <h3 className="mb-2 text-sm font-bold text-ink">Comment ce menu a été composé</h3>

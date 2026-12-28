@@ -60,6 +60,16 @@ async function link(name: string, productId: number) {
   );
 }
 
+/**
+ * POST /weeks/:start/generate est limité à 5 appels par minute et par adresse IP : chaque appel de
+ * test vient d'une adresse différente (X-Forwarded-For, l'app fait confiance au proxy).
+ */
+let generateIp = 0;
+function generate(start: string, body: unknown, client: TestClient = owner) {
+  generateIp++;
+  return client.request('POST', `/api/weeks/${start}/generate`, body, { 'x-forwarded-for': `10.20.${Math.floor(generateIp / 250)}.${generateIp % 250}` });
+}
+
 async function week(start: string): Promise<WeekDetail> {
   const res = await owner.get(`/api/weeks/${start}`);
   expect(res.statusCode).toBe(200);
@@ -360,7 +370,7 @@ describe('génération heuristique (sans Gemini)', () => {
     // Léa absente le vendredi soir : seul repas où le poulet satay (favori) est possible.
     const friday = addDays(W(2), 4);
     await owner.post('/api/absences', { personIds: [lea.id], startDate: friday, endDate: friday, slots: ['dinner'] });
-    const res = await owner.post(`/api/weeks/${W(2)}/generate`, {});
+    const res = await generate(W(2), {});
     expect(res.statusCode).toBe(200);
     const w: WeekDetail = res.json();
     expect(w.generatedBy).toBe('heuristic');
@@ -384,8 +394,8 @@ describe('génération heuristique (sans Gemini)', () => {
     const before = allMeals(await week(W(2)));
     const locked = before[3];
     await owner.patch(`/api/meals/${locked.id}`, { locked: true });
-    const first = allMeals(((await owner.post(`/api/weeks/${W(2)}/generate`, {})).json() as WeekDetail));
-    const second = allMeals(((await owner.post(`/api/weeks/${W(2)}/generate`, {})).json() as WeekDetail));
+    const first = allMeals(((await generate(W(2), {})).json() as WeekDetail));
+    const second = allMeals(((await generate(W(2), {})).json() as WeekDetail));
     expect(first.find((m) => m.id === locked.id)?.recipe?.id).toBe(locked.recipe?.id);
     expect(second.find((m) => m.id === locked.id)?.recipe?.id).toBe(locked.recipe?.id);
     // Un nouveau clic change le menu (variation), sans doublon dans la semaine.
@@ -393,13 +403,13 @@ describe('génération heuristique (sans Gemini)', () => {
     expect(changed).toBeGreaterThan(0);
     expect(new Set(second.map((m) => m.recipe?.id)).size).toBe(14);
     // mealIds : seulement ce repas (même verrouillé) ; les autres ne bougent pas.
-    const only: WeekDetail = (await owner.post(`/api/weeks/${W(2)}/generate`, { mealIds: [locked.id], useAi: false })).json();
+    const only: WeekDetail = (await generate(W(2), { mealIds: [locked.id], useAi: false })).json();
     expect(allMeals(only).filter((m) => m.id !== locked.id).map((m) => m.recipe?.id)).toEqual(second.filter((m) => m.id !== locked.id).map((m) => m.recipe?.id));
   });
 
   it('restes prévus quand le foyer le souhaite', async () => {
     await owner.patch('/api/household', { settings: { plannedLeftovers: true } });
-    const w: WeekDetail = (await owner.post(`/api/weeks/${W(3)}/generate`, { useAi: false })).json();
+    const w: WeekDetail = (await generate(W(3), { useAi: false })).json();
     const leftovers = allMeals(w).filter((m) => m.kind === 'leftovers');
     expect(leftovers.length).toBeGreaterThan(0);
     expect(leftovers.length).toBeLessThanOrEqual(3);
@@ -416,7 +426,7 @@ describe('génération heuristique (sans Gemini)', () => {
   it('409 quand il n’y a rien à planifier', async () => {
     const w = await week(W(2));
     for (const m of allMeals(w)) await owner.patch(`/api/meals/${m.id}`, { locked: true });
-    const res = await owner.post(`/api/weeks/${W(2)}/generate`, {});
+    const res = await generate(W(2), {});
     expect(res.statusCode).toBe(409);
     expect(res.json().error.message).toContain('Aucun repas à planifier');
   });
@@ -436,7 +446,7 @@ describe('génération avec Gemini (FakeGemini)', () => {
       };
     });
     setGemini(fake);
-    const res = await owner.post(`/api/weeks/${W(4)}/generate`, { instructions: 'Plus de légumes', newRecipesMax: 0 });
+    const res = await generate(W(4), { instructions: 'Plus de légumes', newRecipesMax: 0 });
     expect(res.statusCode).toBe(200);
     const w: WeekDetail = res.json();
     expect(w.generatedBy).toBe('gemini');
@@ -468,7 +478,7 @@ describe('génération avec Gemini (FakeGemini)', () => {
         };
       }),
     );
-    const w: WeekDetail = (await owner.post(`/api/weeks/${W(5)}/generate`, { newRecipesMax: 0 })).json();
+    const w: WeekDetail = (await generate(W(5), { newRecipesMax: 0 })).json();
     expect(w.generatedBy).toBe('gemini');
     const first = meal(w, W(5), 'lunch');
     expect(first.presentPersonIds).toContain(lea.id);
@@ -523,7 +533,7 @@ describe('génération avec Gemini (FakeGemini)', () => {
         };
       }),
     );
-    const w: WeekDetail = (await owner.post(`/api/weeks/${W(6)}/generate`, { newRecipesMax: 1 })).json();
+    const w: WeekDetail = (await generate(W(6), { newRecipesMax: 1 })).json();
     expect(w.generatedBy).toBe('gemini');
     const m = meal(w, W(6), 'dinner');
     expect(m.recipe?.title).toBe('Tajine de légumes aux pois chiches');
@@ -545,7 +555,7 @@ describe('génération avec Gemini (FakeGemini)', () => {
         throw geminiUnavailable('Quota Gemini dépassé.');
       }),
     );
-    const w: WeekDetail = (await owner.post(`/api/weeks/${W(7)}/generate`, {})).json();
+    const w: WeekDetail = (await generate(W(7), {})).json();
     expect(w.generatedBy).toBe('heuristic');
     expect(w.generationNotes).toContain('L’assistant IA n’a pas pu proposer de menu (Quota Gemini dépassé)');
     expect(allMeals(w).filter((m) => m.recipe).length).toBe(14);
@@ -554,7 +564,7 @@ describe('génération avec Gemini (FakeGemini)', () => {
   it('useAi: false : pas d’appel à Gemini', async () => {
     const fake = new FakeGemini();
     setGemini(fake);
-    const w: WeekDetail = (await owner.post(`/api/weeks/${W(8)}/generate`, { useAi: false })).json();
+    const w: WeekDetail = (await generate(W(8), { useAi: false })).json();
     expect(w.generatedBy).toBe('heuristic');
     expect(fake.calls.filter((c) => c.label === 'week.generate')).toHaveLength(0);
     setGemini(unconfigured());

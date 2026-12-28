@@ -1,23 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Navigate, useNavigate, useParams } from 'react-router-dom';
-import { CalendarPlus, History, MoreHorizontal, PartyPopper, RefreshCw, Repeat, RotateCcw, Share2, Store, Sun, X } from 'lucide-react';
+import { CalendarPlus, History, MoreHorizontal, PartyPopper, RefreshCw, Repeat, RotateCcw, Share2, Store, Sun, Tags, X } from 'lucide-react';
 import { toast } from 'sonner';
 import type { ProductSummary, ShoppingItemDto, ShoppingListDetail, UpdateShoppingItemRequest } from '@shared/api-types';
 import { ApiError, errorMessage } from '@/api/client';
 import { useReference } from '@/api/queries/reference';
-import { useAddItem, useCompleteList, useCurrentList, useDeleteItem, useGenerateList, useList, useShoppingSync, useUpdateItem, type GenerateListVars } from '@/api/queries/shopping';
+import { useAddItem, useAdoptPromo, useCompleteList, useCurrentList, useDeleteItem, useGenerateList, useList, useShoppingSync, useUpdateItem, type GenerateListVars } from '@/api/queries/shopping';
 import { ProductPicker } from '@/components/catalog/ProductPicker';
 import { Button, Card, DropdownMenu, EmptyState, IconButton, LinkButton, PageHeader, SegmentedControl, StatTile, useConfirm, type DropdownItem } from '@/components/ui';
 import { cn } from '@/lib/cn';
 import { addDays, formatDateFr, formatEuros, formatWeekRange, mondayOf, NBSP, plural, todayIso } from '@/lib/format';
-import { useLocalStorage, useOnline } from '@/lib/hooks';
+import { useLocalStorage, useOnline, usePrefersReducedMotion } from '@/lib/hooks';
 import { CelebrationDialog, CompleteDialog, type CompleteChoice } from '@/features/shopping/CompleteDialog';
 import { ExportDialog } from '@/features/shopping/ExportDialog';
 import { HistoryDialog } from '@/features/shopping/HistoryDialog';
 import { ItemEditDialog } from '@/features/shopping/ItemEditDialog';
 import { BottomBar, GenerationNotice, ShoppingEmpty, ShoppingSkeleton, SyncNotice } from '@/features/shopping/ListNotices';
 import { MissingDialog } from '@/features/shopping/MissingDialog';
-import { groupByRayon, matchesFilter, type FoodFilter } from '@/features/shopping/model';
+import { displayLabel, groupByRayon, hasDeal, matchesFilter, type FoodFilter } from '@/features/shopping/model';
 import { QuickAddBar } from '@/features/shopping/QuickAddBar';
 import { BasketSection, RayonSection } from '@/features/shopping/RayonSection';
 import { RecurringDialog } from '@/features/shopping/RecurringDialog';
@@ -95,6 +95,8 @@ function ListScreen({ list, refreshing }: { list: ShoppingListDetail; refreshing
   const del = useDeleteItem();
   const generate = useGenerateList(monday);
   const complete = useCompleteList();
+  const adopt = useAdoptPromo();
+  const reducedMotion = usePrefersReducedMotion();
 
   const inputRef = useRef<HTMLInputElement>(null);
   const [edit, setEdit] = useState<{ item: ShoppingItemDto; focus?: 'note' } | null>(null);
@@ -106,6 +108,22 @@ function ListScreen({ list, refreshing }: { list: ShoppingListDetail; refreshing
   const [recurringOpen, setRecurringOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+
+  // --- Bons plans : lignes qui ont une promotion équivalente plus avantageuse ---------------
+  // Les lignes affichées sont figées à l'ouverture : une ligne dont on vient de « Prendre » le bon
+  // plan reste visible (nouveau produit) au lieu de disparaître sous le doigt.
+  const [dealIds, setDealIds] = useState<ReadonlySet<string> | null>(null);
+  const dealsRef = useRef<HTMLDivElement>(null);
+  const [scrollToDeals, setScrollToDeals] = useState(0);
+  const showDeals = useCallback(() => {
+    setDealIds(new Set(list.items.filter(hasDeal).map((i) => i.id)));
+    setScrollToDeals((n) => n + 1);
+  }, [list.items]);
+  useEffect(() => {
+    if (!scrollToDeals) return;
+    const id = window.requestAnimationFrame(() => dealsRef.current?.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'start' }));
+    return () => window.cancelAnimationFrame(id);
+  }, [scrollToDeals, reducedMotion]);
 
   // --- Coche : courte célébration avant de rejoindre « Dans le panier » -------------
   const [settling, setSettling] = useState<ReadonlySet<string>>(() => new Set());
@@ -144,6 +162,7 @@ function ListScreen({ list, refreshing }: { list: ShoppingListDetail; refreshing
   // --- Actions sur les articles -------------------------------------------------------
   const { mutate: mutateItem } = update;
   const { mutate: deleteItem } = del;
+  const { mutate: adoptPromo } = adopt;
   const updateItem = useCallback((id: string, patch: UpdateShoppingItemRequest, product?: ProductSummary | null) => mutateItem({ id, patch, product }), [mutateItem]);
 
   const actions: ShoppingItemActions = useMemo(
@@ -160,6 +179,20 @@ function ListScreen({ list, refreshing }: { list: ShoppingListDetail; refreshing
         updateItem(item.id, { productId: null });
         toast.success(`Produit retiré de « ${item.label} ».`);
       },
+      onAdoptPromo: (item) => {
+        const alt = item.promoAlternative;
+        if (!alt) return;
+        adoptPromo(
+          { item },
+          {
+            onSuccess: () =>
+              toast.success(`Bon plan pris : ${displayLabel(alt.product.label)}`, {
+                description: `${formatEuros(alt.savingCents)} d’économie sur « ${displayLabel(item.label)} ».`,
+              }),
+            onError: (err) => toast.error(errorMessage(err)),
+          },
+        );
+      },
       onDelete: async (item) => {
         const ok = await confirm({
           title: `Retirer « ${item.label} » ?`,
@@ -171,7 +204,7 @@ function ListScreen({ list, refreshing }: { list: ShoppingListDetail; refreshing
         deleteItem(item.id);
       },
     }),
-    [confirm, deleteItem, markSettling, updateItem],
+    [adoptPromo, confirm, deleteItem, markSettling, updateItem],
   );
 
   const addLabel = (label: string) => {
@@ -262,10 +295,16 @@ function ListScreen({ list, refreshing }: { list: ShoppingListDetail; refreshing
   const rayons = reference.data?.rayons;
   const counts = useMemo(() => ({ all: items.length, food: items.filter((i) => i.isFood).length, nonfood: items.filter((i) => !i.isFood).length }), [items]);
   const effectiveFilter: FoodFilter = counts[filter] > 0 ? filter : 'all';
+  const dealsMode = !storeMode && dealIds !== null && items.some((i) => dealIds.has(i.id));
   const groups = useMemo(
-    () => groupByRayon(items, rayons, (i) => matchesFilter(i, effectiveFilter) && (!i.checked || settling.has(i.id))).filter((g) => g.items.length > 0),
-    [items, rayons, effectiveFilter, settling],
+    () =>
+      groupByRayon(items, rayons, (i) =>
+        dealsMode && dealIds ? dealIds.has(i.id) && (!i.checked || settling.has(i.id)) : matchesFilter(i, effectiveFilter) && (!i.checked || settling.has(i.id)),
+      ).filter((g) => g.items.length > 0),
+    [items, rayons, effectiveFilter, settling, dealsMode, dealIds],
   );
+  const openDeals = useMemo(() => items.filter(hasDeal), [items]);
+  const openDealsCents = openDeals.reduce((s, i) => s + (i.promoAlternative?.savingCents ?? 0), 0);
   const basket = useMemo(
     () => items.filter((i) => i.checked && !settling.has(i.id) && matchesFilter(i, effectiveFilter)).sort((a, b) => (b.checkedAt ?? '').localeCompare(a.checkedAt ?? '')),
     [items, settling, effectiveFilter],
@@ -307,7 +346,16 @@ function ListScreen({ list, refreshing }: { list: ShoppingListDetail; refreshing
         }
         actions={
           <>
-            <Button variant={storeMode ? 'primary' : 'outline'} tone="basil" leftIcon={<Store />} aria-pressed={storeMode} onClick={() => setStoreMode(!storeMode)}>
+            <Button
+              variant={storeMode ? 'primary' : 'outline'}
+              tone="basil"
+              leftIcon={<Store />}
+              aria-pressed={storeMode}
+              onClick={() => {
+                setStoreMode(!storeMode);
+                setDealIds(null);
+              }}
+            >
               Mode magasin
             </Button>
             <DropdownMenu label="Plus d’options pour la liste" items={menu} trigger={<IconButton aria-label="Plus d’options pour la liste" icon={<MoreHorizontal />} variant="outline" />} />
@@ -333,14 +381,23 @@ function ListScreen({ list, refreshing }: { list: ShoppingListDetail; refreshing
               </div>
             ) : (
               <>
-                <ShoppingSummary list={list} onGenerate={() => void runGenerate()} generating={generate.isPending} className="mb-5 lg:hidden" />
+                <ShoppingSummary list={list} onGenerate={() => void runGenerate()} generating={generate.isPending} onShowDeals={showDeals} className="mb-5 lg:hidden" />
                 {list.lastGeneration && <GenerationNotice info={list.lastGeneration} className="mb-5 lg:hidden" busy={generate.isPending} onIncludeStaples={includeStaples} />}
               </>
             )}
 
             {quickAdd}
 
-            {counts.food > 0 && counts.nonfood > 0 && (
+            <div ref={dealsRef} className="scroll-mt-4" />
+            {dealsMode && (
+              <DealsBanner
+                count={openDeals.length}
+                savingCents={openDealsCents}
+                onExit={() => setDealIds(null)}
+              />
+            )}
+
+            {!dealsMode && counts.food > 0 && counts.nonfood > 0 && (
               <SegmentedControl<FoodFilter>
                 aria-label="Filtrer les articles"
                 fullWidth
@@ -355,15 +412,23 @@ function ListScreen({ list, refreshing }: { list: ShoppingListDetail; refreshing
               />
             )}
 
-            {remaining === 0 && <AllTaken filtered={effectiveFilter !== 'all' && list.checkedCount < list.itemCount} onFinish={openFinish} onShowAll={() => setFilter('all')} />}
+            {!dealsMode && remaining === 0 && <AllTaken filtered={effectiveFilter !== 'all' && list.checkedCount < list.itemCount} onFinish={openFinish} onShowAll={() => setFilter('all')} />}
 
             <div className="flex flex-col gap-6">
               {groups.map((g) => (
-                <RayonSection key={g.rayon} group={g} storeMode={storeMode} settling={settling} unsynced={sync.itemIds} actions={actions} />
+                <RayonSection key={g.rayon} group={g} storeMode={storeMode} settling={settling} unsynced={sync.itemIds} highlighted={dealsMode ? dealIds ?? undefined : undefined} actions={actions} />
               ))}
             </div>
 
-            <BasketSection items={basket} totalCents={basketCents} storeMode={storeMode} unsynced={sync.itemIds} actions={actions} open={basketOpen} onOpenChange={setBasketOpen} />
+            {dealsMode && (
+              <div className="mt-6 flex justify-center">
+                <Button variant="outline" onClick={() => setDealIds(null)}>
+                  Voir toute la liste
+                </Button>
+              </div>
+            )}
+
+            {!dealsMode && <BasketSection items={basket} totalCents={basketCents} storeMode={storeMode} unsynced={sync.itemIds} actions={actions} open={basketOpen} onOpenChange={setBasketOpen} />}
           </div>
 
           <aside className="hidden lg:sticky lg:top-6 lg:block" aria-label="Résumé de la liste">
@@ -376,7 +441,7 @@ function ListScreen({ list, refreshing }: { list: ShoppingListDetail; refreshing
               </>
             ) : (
               <>
-                <ShoppingSummary list={list} onGenerate={() => void runGenerate()} generating={generate.isPending} onFinish={openFinish} />
+                <ShoppingSummary list={list} onGenerate={() => void runGenerate()} generating={generate.isPending} onFinish={openFinish} onShowDeals={showDeals} />
                 {list.lastGeneration && <GenerationNotice info={list.lastGeneration} className="mt-4" busy={generate.isPending} onIncludeStaples={includeStaples} />}
               </>
             )}
@@ -417,6 +482,26 @@ function ListScreen({ list, refreshing }: { list: ShoppingListDetail; refreshing
       <RecurringDialog open={recurringOpen} onClose={() => setRecurringOpen(false)} />
       <HistoryDialog open={historyOpen} onClose={() => setHistoryOpen(false)} />
       <ExportDialog open={exportOpen} onClose={() => setExportOpen(false)} list={list} />
+    </div>
+  );
+}
+
+/** Bandeau du filtre « bons plans » : nombre de lignes, économie possible, retour à la liste. */
+function DealsBanner({ count, savingCents, onExit }: { count: number; savingCents: number; onExit: () => void }) {
+  return (
+    <div role="status" className="mb-5 flex items-center gap-3 rounded-3xl border border-tomato/25 bg-tomato-soft/70 px-4 py-3">
+      <span className="inline-flex size-10 shrink-0 items-center justify-center rounded-2xl bg-tomato-strong text-white shadow-soft" aria-hidden="true">
+        <Tags className="size-5" />
+      </span>
+      <div className="min-w-0 flex-1">
+        <p className="font-semibold text-ink">Bons plans de la semaine</p>
+        <p className="tabular text-[13px] text-ink-soft">
+          {count > 0
+            ? `${count}${NBSP}${plural(count, 'article', 'articles')} moins ${plural(count, 'cher', 'chers')} en promo · ${formatEuros(savingCents)} d’économies possibles`
+            : 'Tous les bons plans sont pris. Bien joué !'}
+        </p>
+      </div>
+      <IconButton aria-label="Revenir à toute la liste" icon={<X />} variant="ghost" onClick={onExit} />
     </div>
   );
 }

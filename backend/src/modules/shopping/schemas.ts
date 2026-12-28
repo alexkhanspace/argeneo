@@ -12,6 +12,7 @@ export const NOTE_MAX = 300;
 export const PACKAGES_MAX = 99;
 export const EVERY_N_WEEKS_MAX = 52;
 export const ACTUAL_TOTAL_MAX_CENTS = 10_000_000;
+export const CLIENT_OP_ID_MAX = 100;
 
 /** Messages français des erreurs portées par l'objet (clé inconnue, corps non JSON). */
 const objectErrorMap: z.ZodErrorMap = (issue, ctx) => {
@@ -97,8 +98,23 @@ export const AddItemSchema = obj({
     .optional(),
   rayon: zRayon.optional(),
   isFood: zBool('isFood').optional(),
+  clientOpId: z
+    .string({ invalid_type_error: 'clientOpId : texte attendu' })
+    .trim()
+    .min(1, 'clientOpId vide')
+    .max(CLIENT_OP_ID_MAX, `clientOpId : ${CLIENT_OP_ID_MAX} caractères au maximum`)
+    .optional(),
 }).refine((b) => b.productId != null || !!b.label, { message: 'label obligatoire sans produit du catalogue', path: ['label'] });
 export type AddItemParsed = z.infer<typeof AddItemSchema>;
+
+export const AdoptPromoSchema = obj({
+  productId: z
+    .number({ invalid_type_error: 'productId : identifiant numérique attendu' })
+    .int('productId : identifiant numérique attendu')
+    .positive('productId : identifiant numérique attendu')
+    .optional(),
+});
+export type AdoptPromoParsed = z.infer<typeof AdoptPromoSchema>;
 
 export const UpdateItemSchema = obj({
   checked: zBool('checked').optional(),

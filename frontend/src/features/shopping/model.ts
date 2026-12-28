@@ -25,13 +25,22 @@ interface BaseOp {
   createdAt: string;
 }
 
-/** Ajout d'un article (identifiant provisoire « tmp-… » jusqu'à la réponse du serveur). */
+/**
+ * Ajout d'un article (identifiant provisoire « tmp-… » jusqu'à la réponse du serveur). Envoyé avec
+ * `clientOpId = opId` : un renvoi après une réponse perdue ne crée pas de doublon côté serveur.
+ */
 export interface AddOp extends BaseOp {
   kind: 'add';
   tempId: string;
   body: AddShoppingItemRequest;
   /** Produit choisi (affichage immédiat de la photo et du prix). */
   product: ProductSummary | null;
+  /**
+   * Déjà envoyé au moins une fois : le serveur a pu l'enregistrer sans que la réponse arrive. Son
+   * corps n'est plus modifié (un renvoi avec le même clientOpId renverrait l'article d'origine) ;
+   * les modifications suivantes deviennent des opérations distinctes.
+   */
+  attempted?: boolean;
 }
 
 export interface UpdateOp extends BaseOp {
@@ -124,6 +133,12 @@ export function patchItem(item: ShoppingItemDto, patch: UpdateShoppingItemReques
   if (patch.label !== undefined) next.label = normalizeLabel(patch.label);
   if (patch.quantityText !== undefined) next.quantityText = patch.quantityText;
   if (patch.note !== undefined) next.note = patch.note;
+  if ((patch.productId !== undefined && patch.productId !== (item.product?.id ?? null)) || (patch.packages !== undefined && patch.packages !== item.packages)) {
+    // Restes et bon plan dépendent du produit et des paquets : le serveur les recalcule.
+    delete next.leftoverCents;
+    delete next.leftoverText;
+    if (patch.productId !== undefined) next.promoAlternative = null;
+  }
   if (patch.productId !== undefined) {
     if (patch.productId === null) {
       next.product = null;
@@ -305,6 +320,144 @@ export function productHint(item: ShoppingItemDto): string | null {
 export function unitPriceText(item: ShoppingItemDto): string | null {
   if (item.packages < 2 || item.priceCents === null) return null;
   return `${item.packages}${NBSP}×${NBSP}${formatEuros(item.priceCents)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Économies : promotions, bons plans, restes au placard
+// ---------------------------------------------------------------------------
+
+/**
+ * Montant habituel de la ligne (prix habituel, sinon prix en rayon, × paquets) quand une promotion
+ * active fait baisser le prix PAYÉ (baisse de prix, remise immédiate), sinon null. Même règle que
+ * `promoSavingsCents` côté serveur (le ticket E.Leclerc crédité sur la carte ne compte pas).
+ */
+export function itemRegularCents(item: Pick<ShoppingItemDto, 'product' | 'packages' | 'estimatedCents'>): number | null {
+  const p = item.product;
+  const promo = p?.promo;
+  if (!p || !promo?.active || item.estimatedCents == null || item.packages <= 0) return null;
+  if (promo.kind !== 'price_cut' && promo.kind !== 'instant_discount') return null;
+  const regular = promo.regularPriceCents ?? p.priceCents;
+  if (regular == null) return null;
+  const total = Math.round(regular * item.packages);
+  return total > item.estimatedCents ? total : null;
+}
+
+/** Économie due à la promotion du produit de la ligne (0 sans promotion qui baisse le prix payé). */
+export function itemPromoSavingCents(item: Pick<ShoppingItemDto, 'product' | 'packages' | 'estimatedCents'>): number {
+  const regular = itemRegularCents(item);
+  return regular == null || item.estimatedCents == null ? 0 : regular - item.estimatedCents;
+}
+
+/** Ligne avec un bon plan à saisir : produit équivalent en promotion, moins cher en caisse. */
+export function hasDeal(item: ShoppingItemDto): boolean {
+  return !item.checked && !!item.promoAlternative && item.promoAlternative.savingCents > 0;
+}
+
+/** Bons plans de la liste : lignes concernées et économie totale possible. */
+export function listDeals(list: ShoppingListDetail): { items: ShoppingItemDto[]; savingCents: number } {
+  const items = list.items.filter(hasDeal);
+  return { items, savingCents: items.reduce((s, i) => s + (i.promoAlternative?.savingCents ?? 0), 0) };
+}
+
+/**
+ * Détail d'un bon plan tiré de la raison du serveur (« Remise immédiate … jusqu'au 3 janv. :
+ * 3 paquets pour 2,97 € au lieu de 3,36 €. ») : la partie achat (« 3 paquets pour 2,97 € au lieu
+ * de 3,36 € ») et le nombre de paquets, si lisibles.
+ */
+export function dealPurchase(reason: string): { text: string | null; packages: number | null } {
+  const idx = reason.lastIndexOf(':');
+  const tail = (idx >= 0 ? reason.slice(idx + 1) : '').trim().replace(/\.$/, '');
+  if (!tail) return { text: null, packages: null };
+  const m = /^(\d+)\s(?:paquets?|pièces?|lots?|boîtes?)\b/.exec(tail);
+  return { text: tail, packages: m ? Number(m[1]) : null };
+}
+
+/**
+ * Adoption locale du bon plan d'une ligne (affichage immédiat, avant la réponse du serveur) :
+ * produit en promotion, montant réduit de l'économie annoncée, paquets d'après la raison.
+ */
+export function adoptDealLocally(list: ShoppingListDetail, itemId: string): ShoppingListDetail {
+  const item = list.items.find((i) => i.id === itemId);
+  const alt = item?.promoAlternative;
+  if (!item || !alt) return list;
+  const p = alt.product;
+  const { packages: parsed } = dealPurchase(alt.reason);
+  const packages = parsed && parsed > 0 ? parsed : item.packages;
+  const estimated = item.estimatedCents == null ? null : Math.max(0, item.estimatedCents - alt.savingCents);
+  const next: ShoppingItemDto = {
+    ...item,
+    product: p,
+    label: item.product && labelKey(item.label) === labelKey(item.product.label) ? normalizeLabel(p.label) : item.label,
+    packages,
+    quantityText: packages !== item.packages ? rewritePackagesText(item.quantityText, packages) : item.quantityText,
+    priceCents: p.effectivePriceCents ?? p.priceCents,
+    estimatedCents: estimated,
+    rayon: p.rayon,
+    isFood: p.isFood,
+    promoAlternative: null,
+  };
+  delete next.leftoverCents;
+  delete next.leftoverText;
+  const promoDelta = itemPromoSavingCents(next) - itemPromoSavingCents(item);
+  const updated = withTotals({ ...list, items: list.items.map((i) => (i.id === itemId ? next : i)) });
+  return {
+    ...updated,
+    possibleSavingsCents: Math.max(0, (list.possibleSavingsCents ?? 0) - alt.savingCents),
+    promoSavingsCents: Math.max(0, (list.promoSavingsCents ?? 0) + promoDelta),
+    leftoverEstimatedCents: Math.max(0, (list.leftoverEstimatedCents ?? 0) - (item.leftoverCents ?? 0)),
+  };
+}
+
+/** Reste lisible d'une ligne : « 1,9 kg restera au placard · ~0,80 € », null si négligeable. */
+export function leftoverLine(item: Pick<ShoppingItemDto, 'leftoverCents' | 'leftoverText' | 'source'>): string | null {
+  if (item.source !== 'menu') return null;
+  const cents = item.leftoverCents ?? 0;
+  if (cents < LEFTOVER_MIN_CENTS) return null;
+  const value = `~${formatEuros(cents)}`;
+  return item.leftoverText ? `${item.leftoverText} · ${value}` : `${value} restera au placard`;
+}
+
+/** En deçà, un reste n'est pas signalé sur la ligne (bout de paquet sans intérêt). */
+export const LEFTOVER_MIN_CENTS = 10;
+
+/** Quantité d'un reste (« 1,9 kg ») d'après « 1,9 kg restera au placard ». */
+export function leftoverQuantity(text: string | null | undefined): string | null {
+  if (!text) return null;
+  const m = /^(.*?)\s+(?:restera|resteront)\s+au\s+placard$/.exec(text.trim());
+  return m ? m[1] : null;
+}
+
+/**
+ * Ce qui rejoindra le placard à la fin des courses (« Ranger les produits au placard ») : pour les
+ * lignes « menu » cochées, seulement le reste après les repas de la semaine (même calcul que le
+ * serveur) ; les autres articles alimentaires cochés en entier.
+ */
+export function pantryPreview(list: ShoppingListDetail): {
+  checkedFood: number;
+  menuCount: number;
+  otherCount: number;
+  leftoverCount: number;
+  leftoverCents: number;
+  examples: string[];
+} {
+  const food = list.items.filter((i) => i.checked && i.isFood);
+  const menu = food.filter((i) => i.source === 'menu');
+  const withRest = menu.filter((i) => (i.leftoverCents ?? 0) > 0 || !!i.leftoverText).sort((a, b) => (b.leftoverCents ?? 0) - (a.leftoverCents ?? 0));
+  const examples: string[] = [];
+  for (const i of withRest) {
+    const q = leftoverQuantity(i.leftoverText);
+    if (!q) continue;
+    examples.push(`${displayLabel(i.label).toLocaleLowerCase('fr-FR')} (${q})`);
+    if (examples.length >= 2) break;
+  }
+  return {
+    checkedFood: food.length,
+    menuCount: menu.length,
+    otherCount: food.length - menu.length,
+    leftoverCount: withRest.length,
+    leftoverCents: withRest.reduce((s, i) => s + (i.leftoverCents ?? 0), 0),
+    examples,
+  };
 }
 
 /** Montant saisi en euros (« 87,40 », « 87.4 € ») -> centimes ; vide -> null ; illisible -> NaN. */

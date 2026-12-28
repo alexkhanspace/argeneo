@@ -39,9 +39,17 @@ export const SKIP_REASONS = ['Pas eu le temps', 'Pas envie', 'On a mangé dehors
 /** Consignes d'exemple pour la génération. */
 export const INSTRUCTION_EXAMPLES = ['Plus de légumes', 'Raclette samedi soir', 'Rien de long mercredi', 'Du poisson une fois', 'Un plat à base de restes', 'Pas de four cette semaine'];
 
-/** Le repas n'a encore rien de prévu (créneau « à planifier »). */
+/**
+ * Le repas n'a encore rien de prévu (créneau « à planifier ») : ni recette, ni plat saisi à la main
+ * (`titleOverride`). Même règle que le serveur (`toPlanCount`, créneau libre d'un report).
+ */
 export function isToPlan(meal: MealDto): boolean {
-  return meal.kind === 'recipe' && !meal.recipe && meal.status === 'planned';
+  return meal.kind === 'recipe' && !meal.recipe && !meal.titleOverride && meal.status === 'planned';
+}
+
+/** Plat saisi à la main, sans recette (« Raclette chez mamie »). */
+export function isCustomDish(meal: MealDto): boolean {
+  return meal.kind === 'recipe' && !meal.recipe && !!meal.titleOverride;
 }
 
 /** Le repas a un contenu (recette, restes, dehors, libre). */
@@ -151,6 +159,24 @@ export function weekStats(week: WeekDetail) {
     lockedCount: meals.filter((m) => m.locked && m.status === 'planned').length,
     empty: meals.every(isToPlan),
   };
+}
+
+/**
+ * Phrase des économies dans les notes de génération (« Mode économies : 3 recettes profitent des
+ * promos : −4,20 €. », « 2 recettes profitent des promos : −1,10 €. ») et montant (« −4,20 € »).
+ */
+export function promoSavingsNote(notes: string[]): { note: string | null; amount: string | null; rest: string[] } {
+  // `note` : phrase sans le préfixe « Mode économies : » ni le montant (affiché à part).
+  // « … profite(nt) des promos : −4,20 € » ou « … aucune de vos recettes ne profite des promotions … »
+  // (la phrase de méthode « Mode économies : 14 repas planifiés… » n'en fait pas partie).
+  const i = notes.findIndex((n) => /profite(?:nt)? des promos/i.test(n) || /ne profite des promotions/i.test(n));
+  if (i < 0) return { note: null, amount: null, rest: notes };
+  const raw = notes[i];
+  const amount = /profite(?:nt)? des promos/i.test(raw) ? (raw.match(/[−-]\s?\d[\d\s\u00a0\u202f]*,\d{2}\s?€/)?.[0] ?? null) : null;
+  let note = raw.replace(/^mode économies\s*:\s*/i, '');
+  if (amount) note = note.replace(/\s*:\s*[−-]\s?\d[\d\s\u00a0\u202f]*,\d{2}\s?€\.?\s*$/, '.');
+  note = note.charAt(0).toLocaleUpperCase('fr-FR') + note.slice(1);
+  return { note, amount: amount ? amount.replace(/^-/, '−') : null, rest: notes.filter((_, k) => k !== i) };
 }
 
 /** Notes de génération en points lisibles (lignes, puis phrases d'un long paragraphe). */

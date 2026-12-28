@@ -1,6 +1,7 @@
 import { useEffect, useSyncExternalStore } from 'react';
-import { onlineManager, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { onlineManager, useMutation, useQuery, useQueryClient, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import type {
+  AdoptPromoRequest,
   GenerateListRequest,
   IsoDate,
   MeResponse,
@@ -8,6 +9,7 @@ import type {
   RecurringItemInput,
   ReportMissingRequest,
   ReportMissingResponse,
+  ShoppingItemDto,
   ShoppingListDetail,
   ShoppingListsQuery,
   ShoppingListSummary,
@@ -23,6 +25,7 @@ import {
   enqueueUpdate,
   getStatus,
   hasPendingFor,
+  hasPendingForItem,
   readSnapshot,
   saveSnapshot,
   settle,
@@ -34,6 +37,7 @@ import {
   type SyncStatus,
   type UpdateInput,
 } from '@/features/shopping/sync';
+import { adoptDealLocally, upsertItem } from '@/features/shopping/model';
 
 /**
  * Module « courses » (API.md, section Courses).
@@ -266,6 +270,71 @@ export function useReportMissing() {
       void qc.invalidateQueries({ queryKey: qk.pantry() });
       void qc.invalidateQueries({ queryKey: [STATS_PREFIX] });
       void qc.invalidateQueries({ queryKey: qk.history() });
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Bons plans (promotions équivalentes)
+// ---------------------------------------------------------------------------
+
+function isListDetail(data: unknown): data is ShoppingListDetail {
+  return !!data && typeof data === 'object' && Array.isArray((data as ShoppingListDetail).items) && typeof (data as ShoppingListDetail).id === 'string';
+}
+
+/** Applique `fn` aux listes en cache qui contiennent l'article ; renvoie leur état précédent. */
+function patchListsWithItem(qc: QueryClient, itemId: string, fn: (list: ShoppingListDetail) => ShoppingListDetail): [QueryKey, ShoppingListDetail][] {
+  const previous: [QueryKey, ShoppingListDetail][] = [];
+  for (const [key, data] of qc.getQueriesData<unknown>({ queryKey: qk.shopping() })) {
+    if (!isListDetail(data) || !data.items.some((i) => i.id === itemId)) continue;
+    previous.push([key, data]);
+    qc.setQueryData<ShoppingListDetail>(key, fn(data));
+  }
+  return previous;
+}
+
+export interface AdoptPromoVars extends AdoptPromoRequest {
+  /** Ligne « menu » non cochée qui a un `promoAlternative`. */
+  item: ShoppingItemDto;
+}
+
+/**
+ * « Prendre » le bon plan d'une ligne (POST /shopping/items/:id/adopt-promo) : la ligne passe aussitôt
+ * au produit en promotion (montant réduit de l'économie annoncée), puis la réponse du serveur la
+ * remplace et la liste est relue (totaux, économies). En ligne seulement ; annulé en cas de refus.
+ *   adopt.mutate({ item }, { onSuccess: (dto) => toast.success(…) })
+ */
+export function useAdoptPromo() {
+  const qc = useSyncEngine();
+  return useMutation<ShoppingItemDto, unknown, AdoptPromoVars, { previous: [QueryKey, ShoppingListDetail][] }>({
+    networkMode: 'always',
+    onMutate: async ({ item }) => {
+      // Une lecture en cours de la liste écraserait l'affichage immédiat.
+      await Promise.all([qc.cancelQueries({ queryKey: qk.shoppingCurrent() }), qc.cancelQueries({ queryKey: qk.shoppingList('').slice(0, 2) })]);
+      return { previous: patchListsWithItem(qc, item.id, (l) => adoptDealLocally(l, item.id)) };
+    },
+    mutationFn: async ({ item, productId }) => {
+      requireOnline('vous pourrez profiter de la promotion');
+      // Une modification en file de cet article (paquets, produit) doit être connue du serveur d'abord.
+      if (hasPendingForItem(item.id)) await settle();
+      const body: AdoptPromoRequest = productId != null ? { productId } : {};
+      return api.post<ShoppingItemDto>(`/shopping/items/${item.id}/adopt-promo`, body);
+    },
+    onError: (_err, _vars, ctx) => {
+      for (const [key, data] of ctx?.previous ?? []) qc.setQueryData(key, data);
+    },
+    onSuccess: (dto) => {
+      patchListsWithItem(qc, dto.id, (l) => upsertItem(l, dto));
+      // Le produit devient le lien (non confirmé) de l'ingrédient : coût des recettes et des semaines.
+      void qc.invalidateQueries({ queryKey: qk.recipes() });
+      void qc.invalidateQueries({ queryKey: ['recipe'] });
+      void qc.invalidateQueries({ queryKey: ['ingredient-match'] });
+      void qc.invalidateQueries({ queryKey: [WEEK_PREFIX] });
+    },
+    onSettled: () => {
+      // Totaux du serveur : économies grâce aux promos, bons plans restants, restes au placard.
+      void qc.invalidateQueries({ queryKey: qk.shoppingCurrent() });
+      void qc.invalidateQueries({ queryKey: qk.shoppingLists() });
     },
   });
 }

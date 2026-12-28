@@ -1,6 +1,7 @@
-import type { ReactNode } from 'react';
+import { useId, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
-import { CheckCheck, PartyPopper, Sparkles } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
+import { CheckCheck, Info, PartyPopper, Sparkles, Tags } from 'lucide-react';
 import type { ShoppingListDetail } from '@shared/api-types';
 import { BudgetGauge, Button, ProgressBar, RingProgress } from '@/components/ui';
 import { cn } from '@/lib/cn';
@@ -8,6 +9,36 @@ import { formatEuros, formatWeekRange, NBSP, plural } from '@/lib/format';
 import { foodEmojiFor } from '@/lib/visual';
 import { useRefMaps } from '@/api/queries/reference';
 import { useWeek } from '@/api/queries/weeks';
+import { listDeals } from './model';
+
+const MINUS = '\u2212';
+/** En deçà, les restes ne sont pas signalés dans le résumé. */
+const LEFTOVER_SHOWN_CENTS = 50;
+
+/** Les restes pèsent-ils assez dans le ticket pour expliquer l'écart (≥ 5 € ou ≥ 10 % du montant) ? */
+export function leftoversMatter(leftoverCents: number, cashCents: number): boolean {
+  if (leftoverCents < 100) return false;
+  return leftoverCents >= 500 || (cashCents > 0 && leftoverCents / cashCents >= 0.1);
+}
+
+/**
+ * Explication de l'écart entre le montant en caisse et le budget quand les restes sont importants :
+ * on achète des paquets entiers, la fin des paquets reste au placard pour les semaines suivantes.
+ */
+export function gapExplanation(input: { cashCents: number; spentBeforeCents: number; budgetCents: number | null; leftoverCents: number }): string | null {
+  const { cashCents, spentBeforeCents, budgetCents, leftoverCents } = input;
+  if (!leftoversMatter(leftoverCents, cashCents)) return null;
+  const total = cashCents + spentBeforeCents;
+  const withoutLeftovers = Math.max(0, total - leftoverCents);
+  if (budgetCents != null && budgetCents > 0 && total > budgetCents) {
+    const over = total - budgetCents;
+    if (withoutLeftovers <= budgetCents) {
+      return `Le dépassement vient de ces restes, qui serviront les semaines suivantes : hors restes, la semaine tient dans le budget (${formatEuros(withoutLeftovers)}).`;
+    }
+    return `Sur les ${formatEuros(over)} de dépassement, ${formatEuros(leftoverCents)} sont ces restes, qui serviront les semaines suivantes : hors restes, la semaine revient à ${formatEuros(withoutLeftovers)}.`;
+  }
+  return `Ces restes serviront les semaines suivantes : hors restes, la semaine revient à ${formatEuros(withoutLeftovers)}.`;
+}
 
 /** Emojis distincts des articles de la liste (illustration « caddie »), non cochés d'abord. */
 function listEmojis(list: ShoppingListDetail, rayonEmoji: (code: string) => string | undefined, max: number): string[] {
@@ -25,7 +56,14 @@ function Stat({ label, value, tone }: { label: string; value: ReactNode; tone?: 
   return (
     <div className="min-w-0 rounded-2xl bg-surface/75 px-3 py-2 shadow-soft backdrop-blur dark:bg-surface-2/80">
       <dt className="truncate text-[11px] font-bold tracking-[0.06em] text-ink-soft uppercase">{label}</dt>
-      <dd className={cn('tabular mt-0.5 truncate font-display text-[17px] leading-tight font-semibold', tone === 'tomato' ? 'text-tomato-ink' : tone === 'saffron' ? 'text-saffron-ink' : tone === 'basil' ? 'text-basil-ink' : 'text-ink')}>{value}</dd>
+      <dd
+        className={cn(
+          'tabular mt-0.5 truncate font-display text-[17px] leading-tight font-semibold',
+          tone === 'tomato' ? 'text-tomato-ink' : tone === 'saffron' ? 'text-saffron-ink' : tone === 'basil' ? 'text-basil-ink' : 'text-ink',
+        )}
+      >
+        {value}
+      </dd>
     </div>
   );
 }
@@ -37,11 +75,138 @@ export interface ShoppingSummaryProps {
   /** Bouton « J'ai fini mes courses » (colonne latérale sur ordinateur). */
   onFinish?: () => void;
   finishDisabled?: boolean;
+  /** « Voir les bons plans » : affiche les lignes qui ont une promotion plus avantageuse. */
+  onShowDeals?: () => void;
   className?: string;
 }
 
+/** Petit bouton « i » qui déplie une info-bulle explicative sous la ligne (tactile et clavier). */
+function InfoToggle({ open, onToggle, controls, label }: { open: boolean; onToggle: () => void; controls: string; label: string }) {
+  return (
+    <button
+      type="button"
+      aria-expanded={open}
+      aria-controls={controls}
+      aria-label={label}
+      onClick={onToggle}
+      className={cn(
+        "relative ml-auto inline-flex size-6 shrink-0 items-center justify-center rounded-full transition-colors after:absolute after:-inset-2.5 after:content-['']",
+        open ? 'bg-ink text-canvas' : 'text-ink-soft hover:bg-surface-3 hover:text-ink',
+      )}
+    >
+      <Info className="size-4" aria-hidden="true" />
+    </button>
+  );
+}
+
+/** À payer en caisse, dont restes au placard (info-bulle), coût des repas, explication de l'écart. */
+function CostBreakdown({ list, spentBefore }: { list: ShoppingListDetail; spentBefore: number }) {
+  const [open, setOpen] = useState(false);
+  const bubbleId = useId();
+  const cash = list.estimatedCents;
+  const meals = typeof list.weekEstimatedCostCents === 'number' ? list.weekEstimatedCostCents : null;
+  const leftover = list.leftoverEstimatedCents ?? 0;
+  const showLeftover = leftover >= LEFTOVER_SHOWN_CENTS;
+  const gap = gapExplanation({ cashCents: cash, spentBeforeCents: spentBefore, budgetCents: list.budgetCents, leftoverCents: leftover });
+  return (
+    <div className="mt-4 rounded-2xl bg-surface/80 px-3.5 py-3 shadow-soft backdrop-blur dark:bg-surface-2/80">
+      <dl className="flex flex-col gap-2 text-[14px]">
+        <div>
+          <div className="flex items-baseline justify-between gap-3">
+            <dt className="min-w-0 font-semibold text-ink">
+              À payer en caisse <span className="font-normal text-ink-soft">(estimé)</span>
+            </dt>
+            <dd className="tabular shrink-0 font-display text-[17px] font-semibold text-ink">{formatEuros(cash)}</dd>
+          </div>
+          {showLeftover && (
+            <div className="mt-0.5 flex items-center gap-1.5 text-[13px] text-ink-soft">
+              <span className="tabular min-w-0">
+                dont <strong className="font-semibold text-ink">{formatEuros(leftover)}</strong> de produits qui resteront au placard
+              </span>
+              <InfoToggle open={open} onToggle={() => setOpen(!open)} controls={bubbleId} label={open ? 'Masquer l’explication des restes' : 'Pourquoi des produits resteront au placard ?'} />
+            </div>
+          )}
+          <AnimatePresence initial={false}>
+            {showLeftover && open && (
+              <motion.div
+                id={bubbleId}
+                initial={{ opacity: 0, height: 0 }}
+                animate={{ opacity: 1, height: 'auto' }}
+                exit={{ opacity: 0, height: 0 }}
+                transition={{ duration: 0.2 }}
+                className="overflow-hidden"
+              >
+                <p role="note" className="relative mt-2 rounded-xl bg-ink px-3 py-2 text-[13px] leading-snug text-canvas">
+                  <span className="absolute -top-1 right-2 size-2.5 rotate-45 bg-ink" aria-hidden="true" />
+                  Les produits s’achètent par paquet entier : c’est la part des paquets que les repas de la semaine n’utiliseront pas (fin du sac de pommes de terre, crème entamée…). En terminant les
+                  courses avec « Ranger au placard », seuls ces restes y sont rangés : les prochaines listes en tiendront compte.
+                </p>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+        {meals !== null && (
+          <div className="flex items-baseline justify-between gap-3 border-t border-line/70 pt-2">
+            <dt className="min-w-0 font-semibold text-ink">Coût des repas de la semaine</dt>
+            <dd className="tabular shrink-0 font-display text-[17px] font-semibold text-basil-ink">{formatEuros(meals)}</dd>
+          </div>
+        )}
+      </dl>
+      {gap && <p className="mt-2 border-t border-line/70 pt-2 text-[13px] leading-snug text-ink-soft">{gap}</p>}
+    </div>
+  );
+}
+
+/** Économies réalisées grâce aux promos et bons plans encore possibles. */
+function SavingsBlock({ list, onShowDeals }: { list: ShoppingListDetail; onShowDeals?: () => void }) {
+  const saved = list.promoSavingsCents ?? 0;
+  const deals = listDeals(list);
+  const possible = deals.savingCents;
+  if (saved <= 0 && possible <= 0) return null;
+  return (
+    <div className="mt-3 flex flex-col gap-2">
+      {saved > 0 && (
+        <p className="tabular flex items-center gap-2 rounded-2xl bg-tomato-soft px-3.5 py-2 text-[14px] font-semibold text-tomato-ink">
+          <span className="text-lg leading-none" aria-hidden="true">
+            🏷️
+          </span>
+          <span className="min-w-0">
+            {MINUS}
+            {formatEuros(saved)} grâce aux promos
+            <span className="block text-[12px] font-medium text-ink-soft">déjà déduits du montant en caisse</span>
+          </span>
+        </p>
+      )}
+      {possible > 0 && deals.items.length > 0 && (
+        <div className="rounded-2xl border border-tomato/25 bg-surface/85 px-3.5 py-3 dark:bg-surface-2/80">
+          <div className="flex items-center gap-3">
+            <span className="inline-flex size-9 shrink-0 items-center justify-center rounded-xl bg-tomato-strong text-white shadow-soft" aria-hidden="true">
+              <Tags className="size-[18px]" />
+            </span>
+            <p className="min-w-0 flex-1 text-[13px] leading-snug text-ink-soft">
+              <span className="block text-[14px] font-semibold text-ink">
+                {deals.items.length}
+                {NBSP}
+                {plural(deals.items.length, 'bon plan', 'bons plans')} en promo
+              </span>
+              <span className="tabular">
+                Encore <strong className="font-semibold text-basil-ink">{formatEuros(possible)}</strong> d’économies possibles
+              </span>
+            </p>
+          </div>
+          {onShowDeals && (
+            <Button size="sm" tone="tomato" variant="soft" fullWidth onClick={onShowDeals} className="mt-2.5">
+              Voir les bons plans
+            </Button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** Résumé illustré : jauge du budget, progression du caddie, totaux et génération depuis le menu. */
-export function ShoppingSummary({ list, onGenerate, generating, onFinish, finishDisabled, className }: ShoppingSummaryProps) {
+export function ShoppingSummary({ list, onGenerate, generating, onFinish, finishDisabled, onShowDeals, className }: ShoppingSummaryProps) {
   const { rayon } = useRefMaps();
   const total = list.itemCount;
   const checked = list.checkedCount;
@@ -65,18 +230,12 @@ export function ShoppingSummary({ list, onGenerate, generating, onFinish, finish
     >
       <span className="bg-grain pointer-events-none absolute inset-0 opacity-30 mix-blend-multiply dark:opacity-10" aria-hidden="true" />
       <div className="relative">
-        <p className="text-xs font-bold tracking-[0.1em] text-basil-ink uppercase">
-          {list.weekStartDate ? `Semaine du ${formatWeekRange(list.weekStartDate)}` : 'Liste en cours'}
-        </p>
+        <p className="text-xs font-bold tracking-[0.1em] text-basil-ink uppercase">{list.weekStartDate ? `Semaine du ${formatWeekRange(list.weekStartDate)}` : 'Liste en cours'}</p>
 
         <div className="mt-3 flex items-center justify-between gap-3">
           <div className="-ml-1 flex shrink-0 flex-col items-center">
-            <BudgetGauge valueCents={list.estimatedCents + spentBefore} budgetCents={list.budgetCents} label="Estimé" size="sm" />
-            {spentBefore > 0 && (
-              <p className="tabular mt-1 max-w-[168px] text-center text-xs text-ink-soft">
-                dont {formatEuros(spentBefore)} déjà dépensés cette semaine
-              </p>
-            )}
+            <BudgetGauge valueCents={list.estimatedCents + spentBefore} budgetCents={list.budgetCents} label="En caisse" size="sm" />
+            {spentBefore > 0 && <p className="tabular mt-1 max-w-[168px] text-center text-xs text-ink-soft">dont {formatEuros(spentBefore)} déjà dépensés cette semaine</p>}
           </div>
           <div className="flex min-w-0 flex-col items-center text-center">
             <RingProgress value={ratio} size={92} thickness={10} tone="basil" aria-label={`${checked} articles pris sur ${total}`}>
@@ -103,16 +262,20 @@ export function ShoppingSummary({ list, onGenerate, generating, onFinish, finish
           </p>
         )}
 
-        <dl className="mt-4 grid grid-cols-2 gap-2">
+        <CostBreakdown list={list} spentBefore={spentBefore} />
+        <SavingsBlock list={list} onShowDeals={onShowDeals} />
+
+        <dl className="mt-3 grid grid-cols-2 gap-2">
           <Stat label="Alimentaire" value={formatEuros(list.foodEstimatedCents)} />
-          <Stat label="Hors alimentaire" value={formatEuros(list.nonFoodEstimatedCents)} />
-          {typeof list.weekEstimatedCostCents === 'number' && <Stat label="Repas prévus" value={formatEuros(list.weekEstimatedCostCents)} tone="basil" />}
-          {(list.unpricedCount ?? 0) > 0 ? (
-            <Stat label="Sans prix" value={`${list.unpricedCount}${NBSP}${plural(list.unpricedCount ?? 0, 'article', 'articles')}`} tone="saffron" />
-          ) : (
-            <Stat label="Articles" value={`${total}${NBSP}${plural(total, 'article', 'articles')}`} />
-          )}
+          <Stat label="Non alim." value={formatEuros(list.nonFoodEstimatedCents)} />
         </dl>
+        {(list.unpricedCount ?? 0) > 0 && (
+          <p className="mt-2 rounded-2xl bg-saffron-soft px-3.5 py-2 text-[13px] font-medium text-saffron-ink">
+            {list.unpricedCount}
+            {NBSP}
+            {plural(list.unpricedCount ?? 0, 'article sans prix connu, non compté', 'articles sans prix connu, non comptés')} dans le montant en caisse.
+          </p>
+        )}
 
         {emojis.length > 0 && (
           <div className="mt-4 flex flex-wrap items-center justify-center gap-1.5" aria-hidden="true">
@@ -161,7 +324,9 @@ export function StoreProgress({ list }: { list: ShoppingListDetail }) {
           {checked}
           <span className="text-ink-soft"> / {total}</span>
         </p>
-        <p className="mt-1 text-[15px] font-medium text-ink-soft">{total - checked === 0 ? 'Tout est dans le caddie !' : `encore ${total - checked}${NBSP}${plural(total - checked, 'article', 'articles')} à prendre`}</p>
+        <p className="mt-1 text-[15px] font-medium text-ink-soft">
+          {total - checked === 0 ? 'Tout est dans le caddie !' : `encore ${total - checked}${NBSP}${plural(total - checked, 'article', 'articles')} à prendre`}
+        </p>
         <ProgressBar value={ratio} tone="basil" size="sm" className="mt-2" aria-label="Progression des courses" />
       </div>
     </div>

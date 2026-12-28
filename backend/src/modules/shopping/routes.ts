@@ -4,6 +4,7 @@ import { parse, zIdParam } from '../../lib/validate';
 import { exportContentType, exportFilename, renderExport } from './export';
 import {
   AddItemSchema,
+  AdoptPromoSchema,
   CompleteListSchema,
   ExportQuerySchema,
   GenerateListSchema,
@@ -16,6 +17,7 @@ import {
 } from './schemas';
 import {
   addItem,
+  adoptPromo,
   completeList,
   createRecurring,
   deleteItem,
@@ -86,6 +88,12 @@ export async function shoppingRoutes(app: FastifyInstance) {
     const { id } = parse(zIdParam, req.params);
     const body = parse(UpdateItemSchema, req.body ?? {});
     return updateItem(app.db, req.auth.householdId, id, body);
+  });
+
+  app.post('/shopping/items/:id/adopt-promo', async (req): Promise<ShoppingItemDto> => {
+    const { id } = parse(zIdParam, req.params);
+    const body = parse(AdoptPromoSchema, req.body ?? {});
+    return adoptPromo(app.db, req.auth.householdId, id, body);
   });
 
   app.delete('/shopping/items/:id', async (req, reply) => {

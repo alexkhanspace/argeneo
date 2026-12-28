@@ -21,6 +21,9 @@ import {
 import { archiveRecipe, createRecipe, getRecipeDetail, getRecipeSummary, listRecipes, patchRecipe, updateRecipe } from './service';
 import { createStarterPack } from './starter';
 
+/** Limite de débit des créations / modifications de recettes (par adresse IP). */
+const WRITE_LIMIT = { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } };
+
 /** Taille maximale d'un enregistrement audio de recette dictée. */
 const MAX_AUDIO_BYTES = 15 * 1024 * 1024;
 
@@ -115,7 +118,7 @@ export async function recipesRoutes(app: FastifyInstance) {
     return parseRecipeInput({ text: body.text });
   });
 
-  app.post('/recipes/suggest', { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (req): Promise<RecipeDraft[]> => {
+  app.post('/recipes/suggest', { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }, async (req): Promise<RecipeDraft[]> => {
     const body = parse(SuggestRecipesSchema, req.body ?? {});
     return suggestRecipes(app.db, req.auth.householdId, body);
   });
@@ -126,7 +129,7 @@ export async function recipesRoutes(app: FastifyInstance) {
     return getRecipeDetail(app.db, req.auth.householdId, id, servings);
   });
 
-  app.post('/recipes', async (req, reply) => {
+  app.post('/recipes', WRITE_LIMIT, async (req, reply) => {
     const body = parse(RecipeInputSchema, req.body ?? {});
     const id = await createRecipe(app.db, req.auth.householdId, req.auth.userId, body);
     const detail = await getRecipeDetail(app.db, req.auth.householdId, id);
@@ -134,7 +137,7 @@ export async function recipesRoutes(app: FastifyInstance) {
     return reply.code(201).send(detail);
   });
 
-  app.put('/recipes/:id', async (req): Promise<RecipeDetail> => {
+  app.put('/recipes/:id', WRITE_LIMIT, async (req): Promise<RecipeDetail> => {
     const { id } = parse(zIdParam, req.params);
     const body = parse(RecipeInputSchema, req.body ?? {});
     await updateRecipe(app.db, req.auth.householdId, req.auth.userId, id, body);

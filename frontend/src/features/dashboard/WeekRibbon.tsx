@@ -5,7 +5,7 @@ import { recipeEmoji } from '@/components/recipes/RecipeImage';
 import { Card, Skeleton } from '@/components/ui';
 import { cn } from '@/lib/cn';
 import { formatDateFr, formatWeekRange, slotLabel } from '@/lib/format';
-import { slotEmoji } from '@/lib/visual';
+import { foodEmojiFor, slotEmoji } from '@/lib/visual';
 import { capitalize, isToPlan, KIND_META, mealRecipe, mealTitle } from '@/features/weeks/meta';
 
 export interface WeekRibbonProps {
@@ -18,7 +18,9 @@ function mealGlyph(meal: MealDto): string {
   if (isToPlan(meal)) return '';
   if (meal.kind !== 'recipe') return KIND_META[meal.kind].emoji;
   const recipe = mealRecipe(meal);
-  return recipe ? recipeEmoji(recipe) : slotEmoji(meal.slot);
+  if (recipe) return recipeEmoji(recipe);
+  // Plat saisi à la main (« Raclette chez mamie ») : emoji d'après son titre.
+  return meal.titleOverride ? foodEmojiFor(meal.titleOverride, slotEmoji(meal.slot)) : slotEmoji(meal.slot);
 }
 
 /** Pastille d'un repas dans le ruban (emoji du plat, coche si cuisiné). */

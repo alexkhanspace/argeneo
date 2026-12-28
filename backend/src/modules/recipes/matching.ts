@@ -15,11 +15,20 @@ import { pricePerThousand } from './pricing';
  * Un lien non confirmé dont le produit n'est plus disponible est recherché à nouveau.
  * Les recherches sans résultat sont notées dans `ingredient_match_misses` pour ne pas
  * être relancées tant que le catalogue (import, produits personnels) n'a pas changé.
+ *
+ * Deux usages distincts d'un même classement (rankCandidates) :
+ *   - PORTION : le lien (moins cher au kilo parmi les équivalents) chiffre une portion de recette ;
+ *   - ACHAT : la liste de courses choisit parmi les équivalents (findEquivalentProducts) le
+ *     conditionnement le moins cher en caisse pour le besoin de la semaine — sauf lien confirmé.
  */
 
 /** Score minimal (0–1) pour retenir automatiquement un candidat. */
 export const MIN_AUTO_SCORE = 0.3;
-/** Candidats jugés équivalents au meilleur : le moins cher (au kilo, au litre, à la pièce) est retenu. */
+/**
+ * Candidats jugés équivalents au meilleur (écart de score) : le moins cher au kilo (au litre, à la
+ * pièce) devient le lien de l'ingrédient (portion) ; la liste de courses achète parmi eux le
+ * conditionnement le moins cher en caisse pour le besoin de la semaine.
+ */
 const PRICE_WINDOW = 0.15;
 /** À défaut, un candidat chiffrable est préféré au meilleur s'il le suit de moins de cet écart. */
 const COSTABLE_TOLERANCE = 0.2;
@@ -111,7 +120,11 @@ const KEY_EXCLUSIONS: [RegExp, RegExp][] = [
   [/^lait( demi.?ecreme| entier| ecreme| frais)?$/, /\b(coco|amande|soja|avoine|riz|choco|chocolat|fraise|vanille|concentre|poudre|infantile|croissance|fermente)\b/],
   [/^beurre( dou| doux| demi.?sel)?$/, /\b(cacahuete|cacao|karite)\b|\b[1-7]\d\s?%/],
   [/^tomate$/, /\b(cerise|cocktail|coktail|sechee?s?|confite?s?|concasse|pelee?s?|pulpe|coulis|sauce|ketchup|farcie?s?|cerises)\b/],
-  [/^poulet( fermier| entier| roti| label rouge| jaune)*$/, /\b(pane|nugget|roti|cuit|tandoori|filet|cuisse|aile|ailes|pilon|escalope|aiguillette|emince|brochette|hache)\b/],
+  // Poulet entier : pas de morceaux (« Cuisses de poulet », « Blancs de poulet » : pluriels compris).
+  [
+    /^poulet( fermier| entier| roti| label rouge| jaune)*$/,
+    /\b(panes?|nuggets?|roti|cuits?|tandoori|filets?|cuisses?|ailes?|pilons?|escalopes?|aiguillettes?|eminces?|emincees?|brochettes?|haches?|hachees?|manchons?|morceaux)\b|\bblancs? (de|du)\b/,
+  ],
   [/^(oeuf|oeufs)$/, /\b(caille|choco|chocolat|paques|lump)\b/],
 ];
 
@@ -133,13 +146,26 @@ export function isCostable(p: ProductSummary, req: Partial<LinkRequest> = {}): b
   return pricePerThousand(p, req.baseUnit ?? null, req.unit ?? null, req.gramsPerPiece ?? null, req.key) != null;
 }
 
+interface RankedCandidate {
+  c: ProductCandidate;
+  /** Score corrigé (variante non demandée pénalisée). */
+  s: number;
+  variant: boolean;
+}
+
 /**
- * Produit retenu automatiquement parmi les candidats de findProductCandidates (null si
- * aucun n'atteint le score minimal) : parmi les candidats équivalents au meilleur, le
- * moins cher à l'unité (kilo, litre, pièce), hors variantes non demandées et prix aberrants.
+ * Classement d'un ingrédient (mêmes règles pour la portion et pour l'achat) :
+ *   - `chosen` : produit retenu pour le LIEN ingrédient → produit, qui sert à estimer une portion
+ *     (coût proportionnel des recettes) : parmi les candidats équivalents au meilleur, le moins cher
+ *     à l'unité (kilo, litre, pièce), hors variantes non demandées et prix aberrants ; null si aucun
+ *     candidat n'atteint le score minimal ;
+ *   - `equivalents` : ces candidats équivalents (même produit demandé, pas de variante non demandée,
+ *     prix au kilo plausible), du moins cher au plus cher à l'unité — parmi eux, la liste de courses
+ *     choisit le conditionnement le moins cher EN CAISSE pour le besoin de la semaine
+ *     (shopping/purchase.ts). Contient toujours `chosen`.
  */
-export function pickCandidate(cands: ProductCandidate[], req: Partial<LinkRequest> = {}): ProductCandidate | null {
-  const scored = cands
+export function rankCandidates(cands: ProductCandidate[], req: Partial<LinkRequest> = {}): { chosen: ProductCandidate | null; equivalents: ProductCandidate[] } {
+  const scored: RankedCandidate[] = cands
     .filter((c) => !excludedFor(req.key, c.product.label))
     .map((c) => {
       const penalty = variantPenalty(req.key, c.product.label);
@@ -147,7 +173,7 @@ export function pickCandidate(cands: ProductCandidate[], req: Partial<LinkReques
     })
     .filter((x) => x.s >= MIN_AUTO_SCORE)
     .sort((a, b) => b.s - a.s);
-  if (!scored.length) return null;
+  if (!scored.length) return { chosen: null, equivalents: [] };
   const best = scored[0].s;
   const price = (p: ProductSummary) => pricePerThousand(p, req.baseUnit ?? null, req.unit ?? null, req.gramsPerPiece ?? null, req.key);
   const priced = scored
@@ -160,14 +186,59 @@ export function pickCandidate(cands: ProductCandidate[], req: Partial<LinkReques
     const byPrice = [...pool].sort((a, b) => a.ppk - b.ppk || b.s - a.s);
     if (byPrice.length === 2) {
       // Deux prix très éloignés : impossible de savoir lequel est faux, on suit le classement de la recherche.
-      return byPrice[0].ppk >= byPrice[1].ppk * OUTLIER_RATIO ? byPrice[0].c : pool[0].c;
+      return byPrice[0].ppk >= byPrice[1].ppk * OUTLIER_RATIO
+        ? { chosen: byPrice[0].c, equivalents: byPrice.map((x) => x.c) }
+        : { chosen: pool[0].c, equivalents: [pool[0].c] };
     }
     // Un prix très inférieur à la médiane trahit une contenance mal lue.
     const median = byPrice[Math.floor(byPrice.length / 2)].ppk;
-    return (byPrice.find((x) => x.ppk >= median * OUTLIER_RATIO) ?? pool[0]).c;
+    const plausible = byPrice.filter((x) => x.ppk >= median * OUTLIER_RATIO);
+    const chosen = (plausible[0] ?? pool[0]).c;
+    return { chosen, equivalents: plausible.length ? plausible.map((x) => x.c) : [chosen] };
   }
   const costable = scored.find((x) => x.s >= best - COSTABLE_TOLERANCE && price(x.c.product) != null);
-  return (costable ?? scored[0]).c;
+  const chosen = (costable ?? scored[0]).c;
+  return { chosen, equivalents: [chosen] };
+}
+
+/**
+ * Produit retenu automatiquement parmi les candidats de findProductCandidates (null si
+ * aucun n'atteint le score minimal) : parmi les candidats équivalents au meilleur, le
+ * moins cher à l'unité (kilo, litre, pièce), hors variantes non demandées et prix aberrants.
+ * C'est le produit qui sert à estimer une portion ; le produit à ACHETER pour la semaine est
+ * choisi par la liste de courses parmi les équivalents (rankCandidates).
+ */
+export function pickCandidate(cands: ProductCandidate[], req: Partial<LinkRequest> = {}): ProductCandidate | null {
+  return rankCandidates(cands, req).chosen;
+}
+
+/**
+ * Produits équivalents pour un lot d'ingrédients (une entrée par clé ayant au moins un
+ * candidat) : candidats de findProductCandidates retenus par rankCandidates. Sert à la liste de
+ * courses (format le moins cher en caisse, promotions équivalentes) ; ne mémorise rien.
+ */
+export async function findEquivalentProducts(
+  db: Queryable,
+  householdId: Uuid,
+  requests: LinkRequest[],
+  opts: { concurrency?: number } = {},
+): Promise<Map<string, ProductSummary[]>> {
+  const byKey = new Map<string, LinkRequest>();
+  for (const r of requests) if (r.key && !isNotPurchasedKey(r.key) && !byKey.has(r.key)) byKey.set(r.key, r);
+  const out = new Map<string, ProductSummary[]>();
+  const todo = [...byKey.values()];
+  const concurrency = Math.max(1, opts.concurrency ?? 4);
+  let next = 0;
+  const worker = async () => {
+    while (next < todo.length) {
+      const req = todo[next++];
+      const candidates = await findProductCandidates(db, householdId, searchTextForKey(req.key), { food: true, limit: 8 });
+      const { equivalents } = rankCandidates(candidates, req);
+      if (equivalents.length) out.set(req.key, equivalents.map((c) => c.product));
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, todo.length) }, worker));
+  return out;
 }
 
 // =============================================================================
@@ -202,7 +273,11 @@ async function loadValidMisses(db: Queryable, householdId: Uuid, keys: string[])
   return new Set(rows.map((r) => r.ingredient_key));
 }
 
-async function storeAutoLink(db: Queryable, householdId: Uuid, key: string, productId: number): Promise<void> {
+/**
+ * Mémorise un lien automatique (non confirmé, source 'auto') : jamais à la place d'un lien confirmé
+ * par le foyer. Utilisé par le rapprochement et par la liste de courses (promotion adoptée).
+ */
+export async function storeAutoLink(db: Queryable, householdId: Uuid, key: string, productId: number): Promise<void> {
   await db.exec(
     `INSERT INTO ingredient_product_links (household_id, ingredient_key, product_id, confirmed, source, updated_at)
      VALUES ($1, $2, $3, false, 'auto', now())

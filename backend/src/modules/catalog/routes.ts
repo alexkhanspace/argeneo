@@ -5,11 +5,12 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import type { CatalogImportDto, CreateProductRequest, PriceSource, UpdateProductRequest } from '@shared/api-types';
+import type { CatalogImportDto, CreateProductRequest, DealsResponse, PriceSource, UpdateProductRequest } from '@shared/api-types';
 import { RAYON_CODES } from '../../domain/reference';
 import { badRequest, tooLarge } from '../../lib/errors';
 import { isMultipart } from '../../lib/multipart';
-import { parse, zIdParam, zQueryBool } from '../../lib/validate';
+import { parse, zCsvList, zIdParam, zQueryBool, zUuid } from '../../lib/validate';
+import { getDeals } from './deals';
 import { createCatalogImport, importSourceFor, inspectCatalogFile, runCatalogImport } from './import';
 import { assertOffEligible, enrichProduct } from './off';
 import {
@@ -57,6 +58,12 @@ const PromoQuerySchema = z.object({
   food: zQueryBool.optional(),
   page: z.coerce.number().int().min(1).max(100_000).optional(),
   pageSize: z.coerce.number().int().min(1).max(100).optional(),
+});
+
+/** GET /api/deals : bons plans (limite des listes, personnes dont on respecte allergies et régimes). */
+const DealsQuerySchema = z.object({
+  limit: z.coerce.number().int('nombre entier attendu').min(1, 'au moins 1').max(100, '100 au maximum').optional(),
+  forPersonIds: zCsvList.pipe(z.array(zUuid).max(50)).optional(),
 });
 
 const UpdateProductSchema = z
@@ -178,6 +185,12 @@ export async function catalogRoutes(app: FastifyInstance) {
   app.get('/catalog/promos', async (req) => {
     const q = parse(PromoQuerySchema, req.query);
     return listPromos(app.db, req.auth.householdId, q);
+  });
+
+  // Bons plans : promotions alimentaires utiles en cuisine + recettes du foyer qui en profitent.
+  app.get('/deals', async (req): Promise<DealsResponse> => {
+    const q = parse(DealsQuerySchema, req.query ?? {});
+    return getDeals(app.db, req.auth.householdId, { limit: q.limit, forPersonIds: q.forPersonIds });
   });
 
   app.post('/catalog/products', async (req, reply) => {

@@ -49,6 +49,8 @@ export interface PromptRecipe {
   code: string;
   recipe: RecipeSummary;
   kcalPerServing?: number | null;
+  /** Économie par portion grâce aux promotions de la semaine, et ingrédients concernés. */
+  promo?: { perServingCents: number; items: string[] } | null;
 }
 
 export interface PromptPerson {
@@ -85,6 +87,10 @@ export interface WeekPromptData {
   expiring: { label: string; expiryDate: IsoDate | null }[];
   history: { date: IsoDate; slot: MealSlot; title: string; status: string; reason: string | null }[];
   skipStats: { isoWeekday: number; slot: MealSlot; planned: number; skipped: number }[];
+  /** Mode économies : minimiser le coût de la semaine. */
+  economy?: boolean;
+  /** Promotions alimentaires de la semaine (lignes déjà rédigées), mode économies. */
+  promos?: string[];
 }
 
 export const WEEK_SYSTEM = `Tu es le planificateur de menus de Kourses, une application familiale française de menus et de courses.
@@ -120,6 +126,9 @@ export function recipeLine(r: PromptRecipe): string {
   const flags = s.dietFlags.filter((f) => !(f === 'viande' && s.dietFlags.some((x) => ['porc', 'boeuf', 'volaille', 'agneau'].includes(x))));
   if (flags.length) bits.push(`contient${NBSP}: ${flags.map((f) => flagLabel.get(f) ?? f).join(', ')}`);
   if (r.kcalPerServing) bits.push(`${Math.round(r.kcalPerServing)}${NBSP}kcal/portion`);
+  if (r.promo && r.promo.perServingCents > 0) {
+    bits.push(`en promo cette semaine${NBSP}: −${formatEurosFr(r.promo.perServingCents)}/portion${r.promo.items.length ? ` (${r.promo.items.slice(0, 3).join(', ')})` : ''}`);
+  }
   if (s.frequency) bits.push(`faite ${FREQ_LABEL[s.frequency]}`);
   if (s.isFavorite) bits.push('favori');
   if (s.avgRating != null) bits.push(`note ${String(s.avgRating).replace('.', ',')}/4`);
@@ -152,6 +161,20 @@ export function buildWeekPrompt(d: WeekPromptData): string {
   if (d.permanentInstructions) L.push(`Consignes permanentes du foyer${NBSP}: ${d.permanentInstructions}`);
   if (d.instructions) L.push(`Consignes pour cette semaine (prioritaires)${NBSP}: ${d.instructions}`);
   L.push('');
+
+  if (d.economy) {
+    L.push('# Mode économies (prioritaire)');
+    L.push(
+      'Le foyer veut dépenser le moins possible cette semaine : choisis en priorité les recettes les moins chères par portion et celles dont des ingrédients sont en promotion (indiqué « en promo cette semaine »), sans jamais répéter un plat, en gardant des repas variés et équilibrés et en respectant allergies, régimes et temps disponible.',
+    );
+    if (d.newRecipesMax > 0) L.push('Une nouvelle recette éventuelle doit être économique et utiliser les produits en promotion ci-dessous.');
+    if (d.promos?.length) {
+      L.push('');
+      L.push(`# Promotions alimentaires de la semaine (${d.promos.length})`);
+      L.push(...d.promos);
+    }
+    L.push('');
+  }
 
   L.push(`# Recettes connues du foyer (${d.recipes.length})`);
   if (d.recipes.length) for (const r of d.recipes) L.push(recipeLine(r));
@@ -218,7 +241,11 @@ export function buildWeekPrompt(d: WeekPromptData): string {
   }
   L.push('- kind "out" (repas à l’extérieur) uniquement si les consignes le demandent ; kind "free" si personne n’est présent ou si les consignes le demandent.');
   L.push('- note : courte justification facultative (« utilise la crème à consommer », « rapide pour le mercredi »…), sinon null.');
-  L.push('- notes : 2 à 4 phrases qui expliquent le menu au foyer (équilibre, budget, astuces).');
+  L.push(
+    d.economy
+      ? '- notes : 2 à 4 phrases qui expliquent le menu au foyer (économies réalisées, promotions utilisées, équilibre, astuces).'
+      : '- notes : 2 à 4 phrases qui expliquent le menu au foyer (équilibre, budget, astuces).',
+  );
   return L.join('\n');
 }
 
@@ -305,7 +332,7 @@ Réponds uniquement avec le JSON demandé.`;
 
 export const SWAP_MODE_FR: Record<SwapMode, string> = {
   other: 'une autre idée, différente du plat actuel',
-  cheaper: 'une idée moins chère que le plat actuel',
+  cheaper: 'une idée moins chère que le plat actuel, qui profite si possible des promotions de la semaine',
   faster: 'une idée plus rapide à préparer que le plat actuel',
   healthier: 'une idée plus équilibrée et plus légère (légumes, protéines maigres)',
   use_expiring: 'une idée qui utilise les produits du placard à consommer rapidement',
@@ -324,6 +351,8 @@ export interface SwapPromptData {
   instructions: string | null;
   expiring: { label: string; expiryDate: IsoDate | null }[];
   knownTitles: string[];
+  /** Promotions alimentaires de la semaine (mode « moins cher »). */
+  promos?: string[];
 }
 
 export function buildSwapPrompt(d: SwapPromptData): string {
@@ -343,6 +372,10 @@ export function buildSwapPrompt(d: SwapPromptData): string {
   if (d.instructions) L.push(`Précisions${NBSP}: ${d.instructions}`);
   if (d.expiring.length) L.push(`Produits du placard à consommer vite${NBSP}: ${joinFr(d.expiring.map((e) => e.label))}.`);
   if (d.knownTitles.length) L.push(`Recettes déjà connues du foyer (ne pas reproposer)${NBSP}: ${d.knownTitles.slice(0, 120).join(' ; ')}.`);
+  if (d.promos?.length) {
+    L.push(`Promotions alimentaires de la semaine (à utiliser de préférence)${NBSP}:`);
+    L.push(...d.promos);
+  }
   L.push('');
   L.push('Renvoie { recipe : fiche complète pour 4 portions, reason : une phrase courte qui explique pourquoi ce plat convient }.');
   return L.join('\n');

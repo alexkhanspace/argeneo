@@ -67,6 +67,7 @@ export const GenerateWeekSchema = obj({
   mealIds: z.array(zUuid).max(50, '50 repas au maximum').optional(),
   newRecipesMax: z.number({ invalid_type_error: 'nombre attendu' }).int('nombre entier attendu').min(0, 'au moins 0').max(7, '7 au maximum').optional(),
   useAi: z.boolean({ invalid_type_error: 'useAi : vrai ou faux attendu' }).optional(),
+  economy: z.boolean({ invalid_type_error: 'economy : vrai ou faux attendu' }).optional(),
 });
 export type GenerateWeekParsed = z.infer<typeof GenerateWeekSchema>;
 
@@ -86,6 +87,8 @@ export const UpdateMealSchema = obj({
   locked: z.boolean({ invalid_type_error: 'locked : vrai ou faux attendu' }).optional(),
   note: optText(500, 'note').optional(),
   leftoversOfMealId: zUuid.nullable().optional(),
+  /** « Replanifier ce repas » : rouvre un repas cuisiné ou non cuisiné. */
+  status: z.literal('planned', { errorMap: () => ({ message: 'statut attendu : planned (replanifier le repas)' }) }).optional(),
 });
 export type UpdateMealParsed = z.infer<typeof UpdateMealSchema>;
 

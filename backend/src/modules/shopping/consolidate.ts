@@ -3,7 +3,10 @@ import { RAYON_BY_CODE, UNITS } from '../../domain/reference';
 import { rayonFromLabel } from '../../domain/rayons';
 import { convertBase, formatBaseQuantity, packagesFor, round, type PackInfo } from '../../domain/units';
 import { agreeName, formatQuantityFr, gramsPerPieceFor, tidyName, unitLabel } from '../recipes/ingredients';
-import { effectiveGramsPerPiece, effectivePack, herbFromGrams, herbGrams, herbPieceGrams, isFreshHerbKey } from '../recipes/pricing';
+import { effectiveGramsPerPiece, herbFromGrams, herbGrams, herbPieceGrams, isFreshHerbKey } from '../recipes/pricing';
+import { choosePurchase, linePrice, packFor, purchaseOption, type PurchaseInfo, type PurchaseNeed } from './purchase';
+
+export { linePrice, packFor } from './purchase';
 
 /**
  * Consolidation de la liste de courses depuis le menu — fonctions PURES (testées dans
@@ -20,6 +23,11 @@ import { effectiveGramsPerPiece, effectivePack, herbFromGrams, herbGrams, herbPi
  *
  * Produits de base (sel, poivre, huile…) et ingrédients facultatifs : exclus par défaut
  * (listés dans `skippedStaples` / `skippedOptional`). L'eau du robinet n'est jamais ajoutée.
+ *
+ * Produit d'une ligne : les ingrédients sont regroupés par le produit LIÉ (celui qui estime une
+ * portion, `portionProduct`) ; si le lien n'est pas confirmé par le foyer et que des produits
+ * équivalents sont fournis (`equivalents`), la ligne achète celui qui coûte le moins EN CAISSE pour le
+ * besoin de la semaine (purchase.ts : 600 g -> sac de 1 kg plutôt que 2,5 kg).
  */
 
 const NBSP = '\u00a0';
@@ -58,6 +66,11 @@ export interface ConsolidateOptions {
   pantry?: PantryStock[] | null;
   includeStaples?: boolean;
   includeOptional?: boolean;
+  /**
+   * Produits équivalents par clé d'ingrédient (findEquivalentProducts) : choix du produit le moins
+   * cher en caisse pour les liens non confirmés, alternatives en promotion. Absent = produit lié acheté.
+   */
+  equivalents?: Map<string, ProductSummary[]> | null;
 }
 
 /** Ligne avant chiffrage (régénération : fusion avec une ligne existante). */
@@ -102,6 +115,14 @@ export interface ConsolidatedLine extends LineDraft {
   rayon: RayonCode;
   isFood: boolean;
   mealIds: Uuid[];
+  /** Produit lié à l'ingrédient (estimation d'une portion) ; `product` = produit acheté. */
+  portionProduct: ProductSummary | null;
+  /** Lien confirmé par le foyer pour au moins un ingrédient de la ligne (produit jamais remplacé). */
+  linkConfirmed: boolean;
+  /** Produits équivalents (produit acheté compris), null si inconnus. */
+  equivalents: ProductSummary[] | null;
+  /** Informations d'achat enregistrées avec la ligne (alternatives, restes). */
+  purchase: PurchaseInfo;
 }
 
 export interface PantryCoverage {
@@ -230,39 +251,8 @@ export function composeQuantityText(pkText: string | null, needText: string | nu
 }
 
 // =============================================================================
-// Prix
-// =============================================================================
-
-/**
- * Prix d'un conditionnement (remise immédiate active dès 1 article déduite) et total pour
- * `packages` conditionnements ; une remise par lot (« BRI : 6,42 € / 2 UVC ») s'applique aux
- * lots complets. null si le produit n'a pas de prix (indisponible).
- */
-export function linePrice(product: ProductSummary | null, packages: number): { priceCents: number | null; estimatedCents: number | null } {
-  if (!product) return { priceCents: null, estimatedCents: null };
-  const unit = product.effectivePriceCents ?? product.priceCents;
-  if (unit == null) return { priceCents: null, estimatedCents: null };
-  const n = Math.max(0, Math.round(packages));
-  let total = unit * n;
-  const promo = product.promo;
-  const min = promo?.minQuantity ?? 1;
-  if (promo?.active && promo.kind === 'instant_discount' && promo.effectivePriceCents != null && min > 1 && n >= min) {
-    const discounted = Math.floor(n / min) * min;
-    total = Math.min(total, promo.effectivePriceCents * discounted + unit * (n - discounted));
-  }
-  return { priceCents: unit, estimatedCents: Math.round(total) };
-}
-
-// =============================================================================
 // Chiffrage d'une ligne
 // =============================================================================
-
-/** Conditionnement retenu pour compter les paquets (null sans produit ou sans contenance). */
-export function packFor(product: ProductSummary | null, displayUnit: UnitCode | null, baseUnit: BaseUnit | null): PackInfo | null {
-  if (!product) return null;
-  const pack = effectivePack(product, displayUnit, baseUnit);
-  return pack.packQty && pack.packUnit ? pack : null;
-}
 
 /** Paquets, prix et textes d'une ligne (besoin déjà déduit du placard). */
 export function finalizeLine(d: LineDraft): Pick<ConsolidatedLine, 'packages' | 'priceCents' | 'estimatedCents' | 'needText'> & { quantityText: string | null } {
@@ -294,11 +284,20 @@ interface Bucket {
   order: number;
   /** Herbe fraîche : quantités en grammes (clé de l'ingrédient). */
   herb?: string;
+  /** Toutes les contributions chiffrées sont comptées en pièces (« 1 poulet », « 2 pâtes brisées »). */
+  pieceOnly: boolean;
+  /** Nombre de pièces (si pieceOnly). */
+  pieces: number;
+  /** Poids d'une pièce propre à l'ingrédient (saisi ou estimé), hors taille d'un élément du produit lié. */
+  intrinsicGpp: number | null;
 }
 
 interface Group {
   key: string;
+  /** Produit lié aux ingrédients (estimation d'une portion). */
   product: ProductSummary | null;
+  /** Au moins une contribution dont le lien est confirmé par le foyer. */
+  confirmed: boolean;
   names: Map<string, { count: number; order: number }>;
   keys: Map<string, { count: number; order: number }>;
   rayonHints: RayonCode[];
@@ -329,13 +328,24 @@ function gramsPerPieceOf(i: IngredientDto, product: ProductSummary | null): numb
   return effectiveGramsPerPiece(stored, product, { key: i.ingredientKey, unit: i.unit });
 }
 
+/**
+ * Poids d'une pièce propre à l'ingrédient : valeur saisie (différente de la taille d'un élément du
+ * produit lié), sinon estimation par clé ; null s'il ne vient que du produit lié (poulet de 10 kg).
+ */
+export function intrinsicGramsPerPiece(i: IngredientDto, product: ProductSummary | null): number | null {
+  const dto = i.gramsPerPiece != null && i.gramsPerPiece > 0 ? i.gramsPerPiece : null;
+  const element = product ? effectiveGramsPerPiece(null, product) : null;
+  if (dto != null && !(element != null && Math.abs(element - dto) < 1e-6)) return dto;
+  return gramsPerPieceFor(i.ingredientKey);
+}
+
 /** Article du placard (quantité en unité de base) -> grammes d'herbe fraîche (pièce = brin). */
 function pantryHerbGrams(qty: number, unit: BaseUnit, key: string): number {
   return herbGrams(qty, unit, null, key);
 }
 
-function rayonOf(g: Group, label: string): { rayon: RayonCode; isFood: boolean } {
-  if (g.product) return { rayon: RAYON_BY_CODE.has(g.product.rayon) ? g.product.rayon : 'autre', isFood: g.product.isFood };
+function rayonOf(g: Group, product: ProductSummary | null, label: string): { rayon: RayonCode; isFood: boolean } {
+  if (product) return { rayon: RAYON_BY_CODE.has(product.rayon) ? product.rayon : 'autre', isFood: product.isFood };
   const hint = g.rayonHints.find((r) => RAYON_BY_CODE.has(r));
   if (hint) return { rayon: hint, isFood: true };
   const byLabel = rayonFromLabel(label, { foodOnly: true });
@@ -371,9 +381,10 @@ export function consolidateShopping(meals: readonly ConsolidateMeal[], opts: Con
       const gKey = product ? `p:${product.id}` : `k:${key}`;
       let g = groups.get(gKey);
       if (!g) {
-        g = { key: gKey, product, names: new Map(), keys: new Map(), rayonHints: [], buckets: [], order };
+        g = { key: gKey, product, confirmed: false, names: new Map(), keys: new Map(), rayonHints: [], buckets: [], order };
         groups.set(gKey, g);
       }
+      if (product && ing.productLinkConfirmed) g.confirmed = true;
       bump(g.names, tidyName(name), order);
       bump(g.keys, key, order);
       if (ing.rayonHint) g.rayonHints.push(ing.rayonHint);
@@ -387,10 +398,11 @@ export function consolidateShopping(meals: readonly ConsolidateMeal[], opts: Con
         qty = herbGrams(qty, unit, ing.unit, herb);
         unit = 'g';
       }
+      const intrinsic = herb ? null : intrinsicGramsPerPiece(ing, product);
       if (qty == null || !unit || !Number.isFinite(qty) || qty <= 0) {
         let b = g.buckets.find((x) => x.unit == null);
         if (!b) {
-          b = { unit: null, qty: 0, unknown: true, units: new Set(), bases: new Set(), gpp, mealIds: [], order };
+          b = { unit: null, qty: 0, unknown: true, units: new Set(), bases: new Set(), gpp, mealIds: [], order, pieceOnly: false, pieces: 0, intrinsicGpp: null };
           g.buckets.push(b);
         }
         pushMeal(b, meal.mealId);
@@ -407,6 +419,9 @@ export function consolidateShopping(meals: readonly ConsolidateMeal[], opts: Con
         b.qty += converted;
         b.units.add(ing.unit ?? null);
         b.bases.add(unit);
+        if (unit === 'piece' && !herb) b.pieces += qty;
+        else b.pieceOnly = false;
+        if (b.intrinsicGpp == null && intrinsic != null) b.intrinsicGpp = intrinsic;
         if (b.gpp == null && gpp != null) b.gpp = gpp;
         if (herb && !b.herb) b.herb = herb;
         pushMeal(b, meal.mealId);
@@ -425,6 +440,9 @@ export function consolidateShopping(meals: readonly ConsolidateMeal[], opts: Con
           mealIds: [meal.mealId],
           order,
           herb,
+          pieceOnly: unit === 'piece' && !herb,
+          pieces: unit === 'piece' && !herb ? qty : 0,
+          intrinsicGpp: intrinsic,
         };
         g.buckets.push(b);
       }
@@ -497,6 +515,7 @@ export function consolidateShopping(meals: readonly ConsolidateMeal[], opts: Con
     }
     if (fullyCovered) continue;
 
+    const herbKey = b.herb && b.unit === 'g' ? b.herb : null;
     const draft: LineDraft = {
       label,
       product: g.product,
@@ -506,16 +525,40 @@ export function consolidateShopping(meals: readonly ConsolidateMeal[], opts: Con
       displayBase,
       gramsPerPiece: b.gpp,
       pantryQty: pantryQty > 0 ? pantryQty : null,
-      herbKey: b.herb && b.unit === 'g' ? b.herb : null,
+      herbKey,
     };
+    // Besoin compté en pièces, converti au poids du produit lié : chaque produit équivalent fixe le poids d'une pièce.
+    const pieces =
+      !herbKey && b.pieceOnly && b.unit && b.unit !== 'piece' && b.pieces > 0 && remaining != null && total != null && total > 0
+        ? { count: round((b.pieces * remaining) / total, 3), gramsPerPiece: b.intrinsicGpp }
+        : null;
+    // Produits équivalents : seulement si le produit lié en fait partie (lien automatique ou Gemini cohérent).
+    const candidates = g.product ? opts.equivalents?.get(keys[0] ?? '') : undefined;
+    const equivalents = g.product && candidates?.some((p) => p.id === g.product?.id) ? candidates : null;
+    let purchaseGpp = b.gpp;
+    let scale = 1;
+    if (g.product && remaining != null && remaining > 0 && b.unit) {
+      const need: PurchaseNeed = { qty: remaining, unit: b.unit, gramsPerPiece: b.gpp, displayUnit, herbKey, pieces: pieces ? { ...pieces, key: keys[0] ?? null } : null };
+      // Lien non confirmé : produit le moins cher en caisse pour le besoin de la semaine (le produit lié
+      // reste celui des portions) ; sinon le produit lié, compté avec le poids d'une pièce qui lui est propre.
+      const choice = equivalents && !g.confirmed ? choosePurchase(need, g.product, equivalents) : purchaseOption(need, g.product);
+      if (choice) {
+        scale = choice.lineQty / remaining;
+        purchaseGpp = choice.gramsPerPiece;
+        draft.product = choice.product;
+        draft.neededQty = choice.lineQty;
+        draft.gramsPerPiece = choice.gramsPerPiece;
+        if (draft.pantryQty != null && scale !== 1) draft.pantryQty = round(draft.pantryQty * scale, 3);
+      }
+    }
     const fin = finalizeLine(draft);
-    const { rayon, isFood } = rayonOf(g, label);
+    const { rayon, isFood } = rayonOf(g, draft.product, label);
     lines.push({
       ...draft,
       lineKey: `${g.key}|${b.unit ?? '-'}`,
       ingredientKey: keys[0] ?? '',
       ingredientKeys: keys,
-      totalQty: total,
+      totalQty: total == null ? null : round(total * scale, 3),
       packages: fin.packages,
       priceCents: fin.priceCents,
       estimatedCents: fin.estimatedCents,
@@ -523,6 +566,19 @@ export function consolidateShopping(meals: readonly ConsolidateMeal[], opts: Con
       rayon,
       isFood,
       mealIds: b.mealIds,
+      portionProduct: g.product,
+      linkConfirmed: g.confirmed,
+      equivalents,
+      purchase: {
+        productId: draft.product?.id ?? null,
+        candidateIds: equivalents ? [...new Set([...(draft.product ? [draft.product.id] : []), ...equivalents.map((p) => p.id)])] : [],
+        portionProductId: g.product?.id ?? null,
+        linkConfirmed: g.confirmed,
+        gramsPerPiece: purchaseGpp ?? null,
+        displayUnit,
+        herbKey,
+        pieces,
+      },
     });
   }
 

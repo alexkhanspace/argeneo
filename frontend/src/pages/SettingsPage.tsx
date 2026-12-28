@@ -4,11 +4,13 @@ import { LogOut } from 'lucide-react';
 import { toast } from 'sonner';
 import { errorMessage } from '@/api/client';
 import { useLogout, useMe } from '@/api/queries/auth';
-import { useHousehold, useServerHealth } from '@/api/queries/household';
+import type { HouseholdDto } from '@shared/api-types';
+import { useHousehold, useServerHealth, useUpdateHousehold } from '@/api/queries/household';
 import { AiStatusCard } from '@/components/ai/AiStatusCard';
 import { CatalogImportCard } from '@/components/catalog/CatalogImportCard';
 import { PageLoader } from '@/components/layout/PageLoader';
-import { Avatar, Badge, Button, Card, CardDescription, CardHeader, EmptyState, LinkButton, Logo, PageHeader, Section, ThemeToggle } from '@/components/ui';
+import { Avatar, Badge, Button, Card, CardDescription, CardHeader, EmptyState, LinkButton, Logo, PageHeader, Section, Switch, ThemeToggle } from '@/components/ui';
+import { SETTINGS_DEFAULTS } from '@/features/foyer/constants';
 import { HouseholdPreferencesCard } from '@/features/foyer/HouseholdPreferencesCard';
 
 /** Déconnexion : vide les caches hors ligne de l'API (`kourses-api*`), ferme la session, renvoie à la connexion. */
@@ -38,7 +40,44 @@ function useLogoutFlow() {
   return { run, pending };
 }
 
-/** Page « Réglages » : compte, préférences du foyer, thème, assistant IA, catalogue, à propos. */
+/**
+ * « Mode économies par défaut » (settings.economyMode) : enregistré aussitôt ; prérempli dans le
+ * dialogue « Générer la semaine » (GenerateWeekRequest.economy).
+ */
+function EconomyModeCard({ household }: { household: HouseholdDto }) {
+  const update = useUpdateHousehold();
+  const saved = household.settings.economyMode ?? SETTINGS_DEFAULTS.economyMode;
+  const [pending, setPending] = useState<boolean | null>(null);
+  const checked = pending ?? saved;
+  const change = (value: boolean) => {
+    setPending(value);
+    update.mutate(
+      { settings: { economyMode: value } },
+      {
+        onSuccess: () => toast.success(value ? 'Mode économies activé par défaut pour vos prochains menus.' : 'Mode économies désactivé par défaut.'),
+        onError: (err) => toast.error(errorMessage(err)),
+        onSettled: () => setPending(null),
+      },
+    );
+  };
+  return (
+    <Card variant={checked ? 'tinted' : 'default'} tone="basil" className="mt-4 transition-colors duration-200">
+      <Switch
+        checked={checked}
+        onChange={change}
+        disabled={update.isPending}
+        label={
+          <span className="inline-flex items-center gap-1.5">
+            Mode économies par défaut <span aria-hidden="true">💰</span>
+          </span>
+        }
+        description="À chaque génération de la semaine, Kourses privilégie les plats les moins chers par portion et les recettes qui profitent des promotions Leclerc. Vous pouvez toujours le changer au moment de générer."
+      />
+    </Card>
+  );
+}
+
+/** Page « Réglages » : compte, préférences du foyer (dont le mode économies), thème, assistant IA, catalogue, à propos. */
 export default function SettingsPage() {
   const me = useMe();
   const household = useHousehold();
@@ -88,6 +127,7 @@ export default function SettingsPage() {
 
       <Section title="Préférences du foyer" icon="🍳" description="Elles guident l’assistant lorsqu’il compose les menus et la liste de courses.">
         <HouseholdPreferencesCard household={household.data} />
+        <EconomyModeCard household={household.data} />
       </Section>
 
       <Section title="Apparence" icon="🎨">

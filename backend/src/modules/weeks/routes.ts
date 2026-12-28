@@ -23,6 +23,10 @@ import {
 import { buildWeekDetail, ensureWeek, getMealDto, getWeekDetail, listWeekSummaries, WEEK_COLUMNS, type WeekRow } from './service';
 import { proposeSwaps } from './swap';
 
+/** Limites de débit (par adresse IP, fenêtre glissante d'une minute) des routes coûteuses (Gemini). */
+const GENERATE_LIMIT = { config: { rateLimit: { max: 5, timeWindow: '1 minute' } } };
+const SWAP_LIMIT = { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } };
+
 /**
  * Module « weeks » — planning de la semaine, repas, absences (voir API.md, section Semaine).
  * Routes authentifiées montées sous /api ; tout est limité au foyer de la session.
@@ -69,7 +73,7 @@ export async function weeksRoutes(app: FastifyInstance) {
     return buildWeekDetail(app.db, hid, row, household);
   });
 
-  app.post('/weeks/:start/generate', async (req): Promise<WeekDetail> => {
+  app.post('/weeks/:start/generate', GENERATE_LIMIT, async (req): Promise<WeekDetail> => {
     const { start } = parse(WeekStartParamSchema, req.params);
     const body = parse(GenerateWeekSchema, req.body ?? {});
     return generateWeek(app.db, req.auth.householdId, req.auth.userId, start, body, { log: req.log, mediaDir: app.config.mediaDir });
@@ -92,7 +96,7 @@ export async function weeksRoutes(app: FastifyInstance) {
     return patchMeal(app.db, req.auth.householdId, id, body);
   });
 
-  app.post('/meals/:id/swap', async (req): Promise<SwapProposal[]> => {
+  app.post('/meals/:id/swap', SWAP_LIMIT, async (req): Promise<SwapProposal[]> => {
     const { id } = parse(zIdParam, req.params);
     const body = parse(SwapMealSchema, req.body ?? {});
     return proposeSwaps(app.db, req.auth.householdId, id, body, { log: req.log });

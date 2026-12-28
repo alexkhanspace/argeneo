@@ -17,6 +17,8 @@ interface CommonProps {
   settling?: ReadonlySet<string>;
   /** Articles dont une modification attend le réseau. */
   unsynced?: ReadonlySet<string>;
+  /** Articles mis en avant (bons plans). */
+  highlighted?: ReadonlySet<string>;
   actions?: Partial<ShoppingItemActions>;
 }
 
@@ -28,7 +30,7 @@ const rowMotion = {
 };
 
 /** Rayon du magasin : pastille colorée, compteur « 3 / 5 », sous-total et articles à prendre. */
-export function RayonSection({ group, storeMode, readOnly, settling, unsynced, actions }: CommonProps & { group: RayonGroup }) {
+export function RayonSection({ group, storeMode, readOnly, settling, unsynced, highlighted, actions }: CommonProps & { group: RayonGroup }) {
   const headingId = useId();
   const color = group.ref?.color ?? FALLBACK_COLOR;
   const done = group.total > 0 && group.checked === group.total;
@@ -66,7 +68,15 @@ export function RayonSection({ group, storeMode, readOnly, settling, unsynced, a
           <AnimatePresence initial={false}>
             {group.items.map((item) => (
               <motion.li key={item.id} {...rowMotion} className="overflow-hidden">
-                <ShoppingItemRow item={item} storeMode={storeMode} readOnly={readOnly} celebrate={settling?.has(item.id)} unsynced={unsynced?.has(item.id)} {...actions} />
+                <ShoppingItemRow
+                  item={item}
+                  storeMode={storeMode}
+                  readOnly={readOnly}
+                  celebrate={settling?.has(item.id)}
+                  unsynced={unsynced?.has(item.id)}
+                  highlight={highlighted?.has(item.id)}
+                  {...actions}
+                />
               </motion.li>
             ))}
           </AnimatePresence>

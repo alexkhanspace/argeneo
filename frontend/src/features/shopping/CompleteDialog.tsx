@@ -7,7 +7,7 @@ import type { ShoppingListDetail } from '@shared/api-types';
 import { Button, Dialog, Field, Input, LinkButton, Switch } from '@/components/ui';
 import { formatEuros, NBSP, plural } from '@/lib/format';
 import { usePrefersReducedMotion } from '@/lib/hooks';
-import { parseEuroInput } from './model';
+import { pantryPreview, parseEuroInput } from './model';
 
 export interface CompleteChoice {
   actualTotalCents: number | null;
@@ -35,7 +35,8 @@ export function CompleteDialog({ open, list, loading, onClose, onConfirm }: Comp
 }
 
 function CompleteForm({ list, loading, onClose, onConfirm }: Omit<CompleteDialogProps, 'open'>) {
-  const checkedFood = useMemo(() => list.items.filter((i) => i.checked && i.isFood).length, [list.items]);
+  const preview = useMemo(() => pantryPreview(list), [list]);
+  const checkedFood = preview.checkedFood;
   const unchecked = list.itemCount - list.checkedCount;
   const [ticket, setTicket] = useState('');
   const [moveToPantry, setMoveToPantry] = useState(checkedFood > 0);
@@ -90,11 +91,7 @@ function CompleteForm({ list, loading, onClose, onConfirm }: Omit<CompleteDialog
           onChange={setMoveToPantry}
           disabled={checkedFood === 0}
           label="Ranger les produits au placard"
-          description={
-            checkedFood > 0
-              ? `${checkedFood}${NBSP}${plural(checkedFood, 'produit alimentaire coché rejoint', 'produits alimentaires cochés rejoignent')} le frigo, le congélateur ou le placard.`
-              : 'Aucun produit alimentaire coché.'
-          }
+          description={checkedFood > 0 ? <PantryDescription preview={preview} /> : 'Aucun produit alimentaire coché.'}
         />
         <Switch
           checked={carryOver && unchecked > 0}
@@ -114,6 +111,48 @@ function CompleteForm({ list, loading, onClose, onConfirm }: Omit<CompleteDialog
         </Button>
       </div>
     </form>
+  );
+}
+
+/**
+ * Ce qui sera rangé (PANTRY-1, même calcul que le serveur) : pour les articles du menu, seulement
+ * les restes — ce que les repas de la semaine n'utiliseront pas ; les ajouts hors menu en entier.
+ */
+function PantryDescription({ preview }: { preview: ReturnType<typeof pantryPreview> }) {
+  const { menuCount, otherCount, leftoverCount, leftoverCents, examples } = preview;
+  const others =
+    otherCount > 0 ? (otherCount === 1 ? ' L’article ajouté hors menu y va en entier.' : ` Les ${otherCount}${NBSP}articles ajoutés hors menu y vont en entier.`) : '';
+  if (menuCount === 0) {
+    return (
+      <>
+        {otherCount}
+        {NBSP}
+        {plural(otherCount, 'produit alimentaire coché rejoint', 'produits alimentaires cochés rejoignent')} le frigo, le congélateur ou le placard.
+      </>
+    );
+  }
+  let detail: string;
+  if (leftoverCount === 0) {
+    detail = ' Ici, rien : les repas utiliseront tout.';
+  } else {
+    const value = leftoverCents > 0 ? `, ~${formatEuros(leftoverCents)}` : '';
+    const more = leftoverCount - examples.length;
+    const listed =
+      examples.length === 0
+        ? `${leftoverCount}${NBSP}${plural(leftoverCount, 'produit', 'produits')}`
+        : more > 0
+          ? `${examples.join(', ')} et ${more}${NBSP}${plural(more, 'autre', 'autres')}`
+          : examples.length > 1
+            ? `${examples.slice(0, -1).join(', ')} et ${examples[examples.length - 1]}`
+            : examples[0];
+    detail = ` Ici : ${listed}${value}.`;
+  }
+  return (
+    <>
+      Seuls les <strong className="font-semibold text-ink">restes</strong> y sont rangés : ce que les repas de la semaine n’utiliseront pas.
+      {detail}
+      {others}
+    </>
   );
 }
 

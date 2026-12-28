@@ -35,7 +35,13 @@ export interface GenerateJsonOptions<T> {
   validate?: (value: unknown) => T;
   model?: string;
   temperature?: number;
+  /** Délai maximal d'UNE requête HTTP. */
   timeoutMs?: number;
+  /**
+   * Échéance globale de l'appel (réessais, correction de la sortie et replis de schéma compris),
+   * défaut 90 s : au-delà, échec `timeout` (503) pour que l'appelant puisse se replier à temps.
+   */
+  deadlineMs?: number;
 }
 
 export interface GenerateTextOptions {
@@ -45,6 +51,8 @@ export interface GenerateTextOptions {
   model?: string;
   temperature?: number;
   timeoutMs?: number;
+  /** Échéance globale de l'appel (réessais compris), défaut 90 s. */
+  deadlineMs?: number;
 }
 
 export interface GenerateImageOptions {

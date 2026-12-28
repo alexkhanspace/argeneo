@@ -28,15 +28,20 @@ export function defaultLookFor(index: number): { color: string; avatar: string }
   return { color: PERSON_COLORS[index % PERSON_COLORS.length].value, avatar: avatars[index % avatars.length] };
 }
 
-/** Valeurs affichées quand un réglage n'est pas défini (le planificateur applique les mêmes repères). */
+/**
+ * Valeurs affichées quand un réglage n'est pas défini : ce sont celles qu'applique le serveur
+ * (temps max 30 / 60 min, 1 nouvelle recette par semaine, pas de photo automatique, mode économies
+ * désactivé).
+ */
 export const SETTINGS_DEFAULTS: Required<Omit<HouseholdSettings, 'plannerInstructions'>> & { plannerInstructions: string } = {
   weekdayMaxMinutes: 30,
   weekendMaxMinutes: 60,
-  newRecipesPerWeek: 2,
+  newRecipesPerWeek: 1,
   shoppingDay: 6,
   plannedLeftovers: false,
   budgetLevel: 'equilibre',
-  autoRecipeImages: true,
+  autoRecipeImages: false,
+  economyMode: false,
   plannerInstructions: '',
 };
 
