@@ -21,7 +21,7 @@ readonly ENV_FILE="/etc/kourses/kourses.env"
 readonly BACKEND_DIR="/opt/kourses/backend"
 readonly RELEASE_ENV="${BACKEND_DIR}/release.env"
 readonly APP_USER="kourses"
-readonly NODE_BIN="/usr/bin/node"
+readonly NODE_BIN="/usr/local/bin/kourses-node"  # lien posé par provision.sh
 
 die() { printf 'kourses-cli : %s\n' "$*" >&2; exit 1; }
 

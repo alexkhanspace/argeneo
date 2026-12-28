@@ -26,7 +26,7 @@ Environment=NODE_ENV=production
 WorkingDirectory=/opt/kourses/backend
 # Tas V8 plafonné sous MemoryMax pour que le ramasse-miettes agisse avant
 # l'OOM-killer ; sources maps pour des traces d'erreur lisibles.
-ExecStart=/usr/bin/node --max-old-space-size=320 --enable-source-maps dist/server.js
+ExecStart=/usr/local/bin/kourses-node --max-old-space-size=320 --enable-source-maps dist/server.js
 
 Restart=on-failure
 RestartSec=5

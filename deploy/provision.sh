@@ -47,7 +47,9 @@ readonly CERT_DIR="${LE_DIR}/live/${DOMAIN}"
 readonly LE_SSL_OPTIONS="${LE_DIR}/options-ssl-nginx.conf"
 readonly LE_DHPARAM="${LE_DIR}/ssl-dhparams.pem"
 readonly CERTBOT_FAILURE_MARK="${DATA_DIR}/.certbot-last-failure"
-readonly NODE_BIN="/usr/bin/node"
+# Chemin stable utilisé par systemd et les scripts : lien vers le binaire Node réel
+# (sur EL10, le paquet nodejs peut installer /usr/bin/node-22 sans /usr/bin/node).
+readonly NODE_BIN="/usr/local/bin/kourses-node"
 readonly NODE_MIN_MAJOR=20
 readonly SWAP_FILE="/swapfile"
 readonly SWAP_SIZE_MB=2048
@@ -218,8 +220,38 @@ step_swap() {
   info "Swap de ${SWAP_SIZE_MB} Mo actif."
 }
 
-node_major() {
-  if [[ -x "${NODE_BIN}" ]]; then "${NODE_BIN}" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0; else echo 0; fi
+# Version majeure d'un binaire Node (0 si absent ou inutilisable).
+node_major_of() {
+  local bin="$1"
+  if [[ -n "${bin}" && -x "${bin}" ]]; then "${bin}" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0; else echo 0; fi
+}
+node_major() { node_major_of "${NODE_BIN}"; }
+
+# Trouve le binaire Node le plus récent installé (>= NODE_MIN_MAJOR) ; vide sinon.
+find_node_binary() {
+  local c best="" best_major=0 major
+  local -a candidates=(/usr/bin/node /usr/bin/node-[0-9]* /usr/local/bin/node)
+  if command -v node >/dev/null 2>&1; then candidates+=("$(command -v node)"); fi
+  while IFS= read -r c; do candidates+=("${c}"); done < <(rpm -qa 'nodejs*' 2>/dev/null | xargs -r rpm -ql 2>/dev/null | grep -E '/bin/node(-[0-9]+)?$' || true)
+  for c in "${candidates[@]}"; do
+    [[ -x "${c}" && "${c}" != "${NODE_BIN}" ]] || continue
+    major="$(node_major_of "${c}")"
+    if (( major > best_major )); then best="${c}"; best_major="${major}"; fi
+  done
+  (( best_major >= NODE_MIN_MAJOR )) && printf '%s\n' "${best}"
+  return 0
+}
+
+# (Re)pointe NODE_BIN vers le binaire Node trouvé.
+link_node_binary() {
+  local real
+  real="$(find_node_binary)"
+  [[ -n "${real}" ]] || return 1
+  real="$(readlink -f "${real}")"
+  if [[ "$(readlink -f "${NODE_BIN}" 2>/dev/null)" != "${real}" ]]; then
+    ln -sfn "${real}" "${NODE_BIN}"
+    info "Lien ${NODE_BIN} -> ${real}."
+  fi
 }
 
 step_packages() {
@@ -238,6 +270,7 @@ step_packages() {
     info "Outils présents (rsync, tar, gzip, openssl, util-linux)."
   fi
 
+  link_node_binary || true
   if (( $(node_major) < NODE_MIN_MAJOR )); then
     if (( EL_MAJOR <= 9 )); then
       info "EL${EL_MAJOR} : activation du module nodejs:22…"
@@ -250,8 +283,12 @@ step_packages() {
       dnf -y --setopt=install_weak_deps=False install nodejs
     fi
   fi
+  link_node_binary || true
   local major
   major="$(node_major)"
+  if (( major < NODE_MIN_MAJOR )); then
+    warn "Binaires Node trouvés : $(ls -1 /usr/bin/node* 2>/dev/null | tr '\n' ' ')$(rpm -ql nodejs 2>/dev/null | grep -E '/bin/' | tr '\n' ' ')"
+  fi
   (( major >= NODE_MIN_MAJOR )) \
     || die "Node.js >= ${NODE_MIN_MAJOR} requis dans ${NODE_BIN} (trouvé : $("${NODE_BIN}" --version 2>/dev/null || echo 'aucun'))."
   info "Node.js $("${NODE_BIN}" --version) (${NODE_BIN})."

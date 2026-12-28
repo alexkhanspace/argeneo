@@ -54,7 +54,7 @@ http_get() {
   if command -v curl >/dev/null; then
     curl -fsS --max-time 5 "$1"
   else
-    /usr/bin/node -e 'fetch(process.argv[1]).then(async (r) => { if (!r.ok) process.exit(1); process.stdout.write(await r.text()); }, () => process.exit(1))' "$1"
+    /usr/local/bin/kourses-node -e 'fetch(process.argv[1]).then(async (r) => { if (!r.ok) process.exit(1); process.stdout.write(await r.text()); }, () => process.exit(1))' "$1"
   fi
 }
 
