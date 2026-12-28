@@ -43,8 +43,9 @@ export default defineConfig({
     },
   },
   server: {
-    port: 5173,
-    proxy: { '/api': { target: 'http://127.0.0.1:8081', changeOrigin: false } },
+    port: Number(process.env.KOURSES_WEB_PORT ?? 5173),
+    strictPort: true,
+    proxy: { '/api': { target: process.env.KOURSES_API_PROXY ?? 'http://127.0.0.1:8081', changeOrigin: false } },
   },
   build: {
     target: 'es2022',
