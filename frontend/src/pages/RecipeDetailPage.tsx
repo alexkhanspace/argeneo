@@ -142,7 +142,8 @@ function RecipeView({ recipe, servings, onServingsChange, updating }: RecipeView
         title: `${recipe.title} (copie)`.slice(0, 120),
         description: recipe.description,
         emoji: recipe.emoji,
-        servings: recipe.servings,
+        // Les quantités reçues sont celles affichées (?servings=N) : la copie garde ces portions.
+        servings: recipe.scaledServings,
         prepMinutes: recipe.prepMinutes,
         cookMinutes: recipe.cookMinutes,
         difficulty: recipe.difficulty,

@@ -59,7 +59,8 @@ for f in http tls tls-listen tls-noh2; do
   if grep -Eq '^[[:space:]]*gzip' "${WORK}/${f}.conf"; then fail "${f} : directive gzip (doublon avec Argeneo)"; else pass "${f} : aucune directive gzip"; fi
   has "${WORK}/${f}.conf" "location ^~ /api/" "${f} : proxy /api"
   has "${WORK}/${f}.conf" "proxy_pass         http://127.0.0.1:8081;" "${f} : backend 127.0.0.1:8081"
-  has "${WORK}/${f}.conf" "proxy_read_timeout    120s;" "${f} : délai 120 s pour l'IA"
+  has "${WORK}/${f}.conf" "proxy_read_timeout    300s;" "${f} : délai de lecture 300 s pour l'IA"
+  has "${WORK}/${f}.conf" "proxy_send_timeout    300s;" "${f} : délai d'envoi 300 s"
   has "${WORK}/${f}.conf" "client_max_body_size 80m;" "${f} : envoi jusqu'à 80 Mo"
   has "${WORK}/${f}.conf" "try_files \$uri \$uri/ /index.html;" "${f} : repli SPA"
   has "${WORK}/${f}.conf" "root  /opt/kourses/frontend;" "${f} : racine /opt/kourses/frontend"
@@ -92,6 +93,22 @@ has_not "${WORK}/tls-listen.conf" "http2 on;" "tls-listen : pas de directive htt
 has     "${WORK}/tls-listen.conf" "ssl_protocols TLSv1.2 TLSv1.3;" "tls-listen : réglages TLS de repli"
 has_not "${WORK}/tls-listen.conf" "ssl_dhparam" "tls-listen : pas de dhparam absent"
 has_not "${WORK}/tls-noh2.conf" "http2" "tls-noh2 : sans module http2"
+
+# Le délai du proxy doit dépasser le budget Gemini de la génération de semaine
+# (2 essais de generateJson + attentes et jeton Vertex) : sinon nginx coupe avant
+# le repli heuristique et l'utilisateur voit « Le serveur Kourses ne répond pas ».
+PLANNER="${REPO_ROOT}/backend/src/modules/weeks/planner.ts"
+read_timeout="$(sed -n 's/^[[:space:]]*proxy_read_timeout[[:space:]]*\([0-9][0-9]*\)s;.*/\1/p' "${WORK}/tls.conf" | head -n1)"
+planner_ms="$(grep -o 'timeoutMs: *[0-9_]*' "${PLANNER}" 2>/dev/null | tr -dc '0-9\n' | sort -n | tail -n1 || true)"
+if [[ -z "${read_timeout}" ]]; then
+  fail "proxy_read_timeout illisible dans le rendu"
+elif [[ -z "${planner_ms}" ]]; then
+  echo "  (délai Gemini du planificateur introuvable dans ${PLANNER} : comparaison ignorée)"
+elif (( read_timeout >= 2 * planner_ms / 1000 + 30 )); then
+  pass "proxy_read_timeout ${read_timeout} s > 2 × ${planner_ms} ms (Gemini du planificateur) + marge"
+else
+  fail "proxy_read_timeout ${read_timeout} s trop court pour 2 × ${planner_ms} ms (Gemini du planificateur) + 30 s"
+fi
 
 render 1 directive "${LE_OPTS}" "${LE_DH}" > "${WORK}/tls-bis.conf"
 if cmp -s "${WORK}/tls.conf" "${WORK}/tls-bis.conf"; then pass "rendu déterministe"; else fail "rendu non déterministe"; fi

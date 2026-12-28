@@ -150,10 +150,31 @@ Internet ──HTTPS──> nginx ─┬─ argeneo.fr          → Argeneo (inc
 | vhost nginx | `/etc/nginx/conf.d/courses.argeneo.fr.conf` (généré depuis `deploy/nginx/`) |
 | Outils | `kourses-cli`, `kourses-backup`, `kourses-restore` (dans `/usr/local/bin`) |
 
+### Hébergement du code et déclenchement
+
+Le code de production est hébergé dans la **branche orpheline `kourses` du dépôt
+`alexkhanspace/argeneo`** (dont `main` est **Argeneo**, qui fournit le secret
+`VPS_SSH_KEY_B64`). Conséquences :
+
+- **mettre en production = pousser sur la branche `kourses`** de ce dépôt (depuis un
+  clone local dont le remote s'appelle `argeneo` : `git push argeneo main:kourses`).
+  **Jamais sur `main`** : c'est la branche d'Argeneo (historique différent ; un push
+  forcé écraserait Argeneo) ;
+- dans l'onglet *Actions*, les exécutions de Kourses apparaissent sous le workflow
+  **« Build & Deploy »** (nom du `deploy.yml` d'Argeneo, même chemin de fichier) : il
+  n'y a pas de workflow « Déploiement » dans la liste ;
+- **déploiement manuel** : *Actions › Build & Deploy › Run workflow* en choisissant
+  **explicitement la branche `kourses`**. **Attention** : avec la branche proposée par
+  défaut (`main`), c'est **Argeneo** qui est redéployé en production.
+
+La mention « push sur `main` » de `deploy.yml` ne vaut que pour un futur dépôt dédié
+à Kourses.
+
 ### Fonctionnement
 
-1. **GitHub Actions** (`deploy.yml`, à chaque push sur `main` ou à la demande) lance
-   la CI, construit le back-end et le front-end, puis appelle `deploy/deploy.sh`.
+1. **GitHub Actions** (`.github/workflows/deploy.yml`, à chaque push sur la branche
+   `kourses` ou à la demande, voir ci-dessus) lance la CI, construit le back-end et le
+   front-end, puis appelle `deploy/deploy.sh`.
 2. **`deploy/deploy.sh`** prépare un paquet (bundle, migrations, `node_modules` de
    production, version `1.0.0+<commit>`), l'envoie par `rsync` dans
    `/opt/kourses/.incoming` et lance `activate.sh` sur le serveur. Les secrets sont
@@ -161,12 +182,33 @@ Internet ──HTTPS──> nginx ─┬─ argeneo.fr          → Argeneo (inc
 3. **`deploy/activate.sh`** exécute `provision.sh`, bascule la release
    (l'ancienne devient `*.prev`), redémarre le service et vérifie
    `/api/health` (version attendue). **En cas d'échec : journal affiché, retour
-   automatique à la release précédente**, déploiement en erreur.
+   automatique à la release précédente**, déploiement en erreur. Les journaux
+   GitHub Actions étant publics, seul un extrait expurgé est affiché (messages depuis
+   le redémarrage, sans les lignes de requêtes, IP, URL de médias ni codes
+   d'invitation) ; le journal complet est copié sur le serveur dans
+   `/var/log/kourses-deploy-<date>.log` (root, 0600).
 4. **`deploy/provision.sh`** (idempotent, rejoué à chaque fois) : Node.js ≥ 20,
    utilisateur `kourses`, dossiers, fichier d'environnement (secrets générés une seule
-   fois, clés manquantes ajoutées, clé Gemini mise à jour si fournie), rôle et base
-   PostgreSQL + extensions, SELinux, unités systemd, outils, swap de 2 Go si aucun,
-   vhost nginx et certificat Let's Encrypt.
+   fois, clés manquantes ajoutées, clé Gemini mise à jour si fournie), **accès à Gemini
+   par Vertex AI** (ci-dessous), rôle et base PostgreSQL + extensions, SELinux, unités
+   systemd, outils, swap de 2 Go si aucun, vhost nginx et certificat Let's Encrypt.
+
+### Gemini en production : Vertex AI
+
+Sans clé `GEMINI_API_KEY`, `provision.sh` fait appeler Gemini **par Vertex AI**
+(Google Cloud) avec le **compte de service d'Argeneo** : le fichier désigné par
+`ARGENEO_GEMINI_SA_PATH` (dans `/etc/argeneo/argeneo.env` ou l'unité
+`argeneo-backend`) est **copié** dans `/etc/kourses/gemini-sa.json` (root:kourses,
+0640) ; rien n'est modifié côté Argeneo. Il renseigne `GEMINI_VERTEX_SA_PATH`,
+`GEMINI_VERTEX_PROJECT` (projet d'Argeneo), `GEMINI_VERTEX_LOCATION` (`global`) et
+`GEMINI_FALLBACK_MODEL` dans `/etc/kourses/kourses.env`. C'est le mode actuel de
+production. `KOURSES_NO_VERTEX=1` désactive cette réutilisation.
+
+> **Une clé `GEMINI_API_KEY` est prioritaire sur Vertex AI.** Créer le secret GitHub
+> `GEMINI_API_KEY` fait donc quitter Vertex AI au déploiement suivant (la clé est
+> écrite dans `kourses.env` à chaque déploiement). Pour revenir à Vertex AI :
+> supprimer le secret **et** la ligne `GEMINI_API_KEY=` de `/etc/kourses/kourses.env`,
+> puis `sudo systemctl restart kourses-backend`.
 
 ### Secrets GitHub à créer
 
@@ -175,7 +217,7 @@ Internet ──HTTPS──> nginx ─┬─ argeneo.fr          → Argeneo (inc
 | Secret | Obligatoire | Contenu |
 |---|---|---|
 | `VPS_SSH_KEY_B64` | oui | Clé privée SSH de `rocky@argeneo.fr` (la même que pour Argeneo), en base64 sur une ligne : `base64 -w0 < ~/.ssh/id_ed25519` (Linux) ou `base64 -i ~/.ssh/id_ed25519 \| tr -d '\n'` (macOS) |
-| `GEMINI_API_KEY` | conseillé | Clé API Gemini (Google AI Studio). Sans elle, l'IA est désactivée et l'application fonctionne en mode heuristique |
+| `GEMINI_API_KEY` | non | **À ne pas créer en production actuelle** : Gemini y passe par Vertex AI (compte de service d'Argeneo, voir plus haut). Si elle est fournie, cette clé API Gemini (Google AI Studio) **remplace** Vertex AI. Sans clé ni compte de service, l'IA est désactivée et l'application fonctionne en mode heuristique |
 | `CERTBOT_EMAIL` | non | E-mail du compte Let's Encrypt (sinon le compte existant d'Argeneo est réutilisé) |
 | `VPS_KNOWN_HOSTS` | non | Empreinte du serveur (`ssh-keyscan -t ed25519 argeneo.fr`) ; sinon acceptée au premier contact |
 
@@ -184,7 +226,10 @@ Internet ──HTTPS──> nginx ─┬─ argeneo.fr          → Argeneo (inc
 1. Vérifier le DNS : `dig +short courses.argeneo.fr` doit renvoyer la même IP que
    `dig +short argeneo.fr` (sinon le certificat n'est pas demandé et le site reste en HTTP).
 2. Créer les secrets ci-dessus.
-3. Pousser sur `main`, ou *Actions › Déploiement › Run workflow*.
+3. Pousser sur la branche **`kourses`** du dépôt `alexkhanspace/argeneo`
+   (`git push argeneo main:kourses`, **jamais sur `main`**), ou *Actions › Build &
+   Deploy › Run workflow* avec la branche **`kourses`** sélectionnée (la branche
+   `main` proposée par défaut redéploie Argeneo).
    Depuis un poste (Linux ou macOS, accès SSH à `rocky@argeneo.fr`) :
    ```bash
    ./deploy/deploy.sh                       # build + envoi + activation
@@ -214,7 +259,9 @@ systemctl list-timers kourses-backup.timer certbot-renew.timer
 
 ### Mettre à jour, revenir en arrière
 
-Une mise à jour = un push sur `main` (les migrations SQL s'appliquent au démarrage).
+Une mise à jour = un push sur la branche **`kourses`** du dépôt `alexkhanspace/argeneo`
+(`git push argeneo main:kourses`, jamais sur `main`, qui est Argeneo) ; les migrations
+SQL s'appliquent au démarrage.
 Retour manuel à la release précédente (et retour en avant en relançant la commande) :
 
 ```bash
@@ -228,8 +275,11 @@ ssh rocky@argeneo.fr 'sudo bash /opt/kourses/.incoming/deploy/activate.sh --roll
 
 `/etc/kourses/kourses.env` (modèle commenté : [`deploy/etc/kourses.env.example`](deploy/etc/kourses.env.example)) :
 `DATABASE_URL`, `KOURSES_DB_PASSWORD`, `KOURSES_JWT_SECRET`, `KOURSES_COOKIE_SECURE=true`,
-`KOURSES_MEDIA_DIR`, `KOURSES_PUBLIC_URL`, `GEMINI_API_KEY`, `GEMINI_MODEL`
-(`gemini-3.5-flash`), `GEMINI_IMAGE_MODEL` (`gemini-2.5-flash-image`), `LOG_LEVEL`, `TZ`.
+`KOURSES_MEDIA_DIR`, `KOURSES_PUBLIC_URL`, `GEMINI_VERTEX_SA_PATH`,
+`GEMINI_VERTEX_PROJECT`, `GEMINI_VERTEX_LOCATION` (Vertex AI, mode actuel),
+`GEMINI_API_KEY` (prioritaire sur Vertex AI si renseignée), `GEMINI_MODEL`
+(`gemini-3.5-flash`), `GEMINI_FALLBACK_MODEL`, `GEMINI_IMAGE_MODEL`
+(`gemini-2.5-flash-image`), `LOG_LEVEL`, `TZ`.
 Après une modification : `sudo systemctl restart kourses-backend`.
 
 ---
@@ -289,14 +339,14 @@ résultat vérifié : `sudo -u postgres dropdb kourses_avant_restauration_<date
 
 | Symptôme | Où regarder |
 |---|---|
-| Déploiement en échec | Sortie de l'étape « Envoi et activation » : journal du backend et retour automatique à la release précédente |
+| Déploiement en échec | Sortie de l'étape « Envoi et activation » (exécution « Build & Deploy » de la branche `kourses`) : extrait expurgé du journal et retour automatique à la release précédente ; journal complet sur le serveur : `sudo ls -t /var/log/kourses-deploy-*.log` |
 | Le backend ne démarre pas | `journalctl -u kourses-backend -n 100`, `systemctl status kourses-backend` |
 | Erreur de base de données | `pg_hba.conf` doit autoriser `host … 127.0.0.1/32 scram-sha-256` ; `provision.sh` ne le modifie jamais |
 | Page blanche, 403, 502 | `sudo nginx -t`, `sudo tail -f /var/log/nginx/kourses.error.log`, `sudo ausearch -m avc -ts recent` (SELinux), `sudo restorecon -Rv /opt/kourses/frontend` |
 | « Le serveur Kourses ne répond pas » | backend arrêté ou en redémarrage : `systemctl restart kourses-backend` |
 | Pas de HTTPS / connexion impossible | `sudo certbot certificates`, `/var/log/letsencrypt/letsencrypt.log`, DNS de `courses.argeneo.fr` ; relancer `provision.sh` (ci-dessous). Les cookies de session sont « Secure » : HTTPS est indispensable |
 | Renouvellement du certificat | `sudo certbot renew --dry-run` (timer `certbot-renew.timer`) |
-| IA indisponible | `GEMINI_API_KEY` dans `/etc/kourses/kourses.env` (ou secret GitHub), puis redémarrage |
+| IA indisponible | *Réglages › Assistant IA › Tester la connexion* (`POST /api/ai/check`) ; `journalctl -u kourses-backend \| grep -i vertex` (« mode Vertex AI » attendu au démarrage) ; `/etc/kourses/gemini-sa.json` présent et `GEMINI_VERTEX_*` renseignées dans `/etc/kourses/kourses.env` (sinon relancer `provision.sh`), puis `sudo systemctl restart kourses-backend`. Ne pas créer `GEMINI_API_KEY` pour « réparer » : elle remplacerait Vertex AI |
 
 Relancer le provisioning à la main (idempotent) :
 

@@ -16,12 +16,13 @@ import type {
   SwapProposal,
   Uuid,
   VoiceAction,
+  VoiceShoppingItem,
   WeekDetail,
 } from '@shared/api-types';
 import { api } from '@/api/client';
 import { qk } from '@/api/queryKeys';
 import { invalidateAfterVoiceAction } from '@/api/queries/voice';
-import { formatEuros, formatWeekRange, plural } from '@/lib/format';
+import { formatEuros, formatWeekRange, mondayOf, plural } from '@/lib/format';
 import type { CardResult } from './model';
 import { momentFr } from './model';
 
@@ -36,6 +37,9 @@ export function draftToRecipeInput(draft: RecipeDraft): RecipeInput {
   return input;
 }
 
+/** Articles d'une carte « Ajouter à la liste » déjà envoyés (même objet tant que la ligne n'est pas modifiée). */
+const addedShoppingItems = new WeakSet<VoiceShoppingItem>();
+
 export async function executeVoiceAction(action: VoiceAction, qc: QueryClient, today: string): Promise<CardResult> {
   const result = await run(action, today);
   invalidateAfterVoiceAction(qc, action.type, action.type === 'generate_week' ? { weekStart: action.weekStart } : {});
@@ -47,14 +51,18 @@ async function run(a: VoiceAction, today: string): Promise<CardResult> {
     case 'add_shopping_items': {
       const list = await api.get<ShoppingListDetail>('/shopping/lists/current');
       for (const item of a.items) {
+        // Déjà ajouté lors d'un essai précédent (échec plus loin dans la liste) : le serveur
+        // additionnerait les paquets, « Réessayer » ne renvoie que les articles restants.
+        if (addedShoppingItems.has(item)) continue;
         const body: AddShoppingItemRequest = {
           productId: item.productId ?? null,
-          label: item.label,
+          label: item.label.trim() || undefined,
           quantityText: item.quantityText?.trim() || null,
           packages: Math.max(1, item.packages ?? 1),
           source: 'voice',
         };
         await api.post<ShoppingItemDto>(`/shopping/lists/${list.id}/items`, body);
+        addedShoppingItems.add(item);
       }
       const n = a.items.length;
       return { message: `${n} ${plural(n, 'article ajouté', 'articles ajoutés')} à la liste de courses.`, link: { to: '/courses', label: 'Voir la liste' } };
@@ -62,7 +70,7 @@ async function run(a: VoiceAction, today: string): Promise<CardResult> {
     case 'report_missing': {
       const suggestions: ReportMissingResponse['suggestions'] = [];
       for (const item of a.items) {
-        const res = await api.post<ReportMissingResponse>('/shopping/missing', { label: item.label, productId: item.productId ?? null, mealId: a.mealId ?? null });
+        const res = await api.post<ReportMissingResponse>('/shopping/missing', { label: item.label.trim() || undefined, productId: item.productId ?? null, mealId: a.mealId ?? null });
         suggestions.push(...res.suggestions);
       }
       const n = a.items.length;
@@ -119,8 +127,14 @@ async function run(a: VoiceAction, today: string): Promise<CardResult> {
       };
     }
     case 'set_budget': {
+      // Budget habituel du foyer ET budget de la semaine en cours (déjà créée, elle garde sinon
+      // l'ancien montant copié à sa création) — comme « Budget de la semaine » + « par défaut ».
       const household = await api.patch<HouseholdDto>('/household', { weeklyBudgetCents: a.weeklyBudgetCents });
-      return { message: `Budget fixé à ${formatEuros(household.weeklyBudgetCents ?? a.weeklyBudgetCents)} par semaine.`, link: { to: '/foyer', label: 'Voir le foyer' } };
+      const week = await api.patch<WeekDetail>(`/weeks/${mondayOf(today)}`, { budgetCents: a.weeklyBudgetCents });
+      return {
+        message: `Budget fixé à ${formatEuros(week.budgetCents ?? household.weeklyBudgetCents ?? a.weeklyBudgetCents)} par semaine, dès cette semaine.`,
+        link: { to: `/semaine/${week.startDate}`, label: 'Voir la semaine' },
+      };
     }
     case 'generate_week': {
       const week = await api.post<WeekDetail>(`/weeks/${a.weekStart}/generate`, a.instructions?.trim() ? { instructions: a.instructions.trim() } : {});

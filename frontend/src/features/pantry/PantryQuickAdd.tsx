@@ -1,17 +1,17 @@
-import { useId, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { toast } from 'sonner';
 import { Info, Mic, Plus, Trash2 } from 'lucide-react';
-import type { PantryItemInput, PantryLocation, PantryParseResponse } from '@shared/api-types';
+import type { PantryItemDto, PantryItemInput, PantryLocation, PantryParseResponse } from '@shared/api-types';
 import { errorMessage } from '@/api/client';
-import { useBulkAdd, useParsePantry } from '@/api/queries/pantry';
+import { useParsePantry, usePantry, useQuickAddPantry } from '@/api/queries/pantry';
 import { DictationDialog } from '@/components/voice/DictationDialog';
-import { Button, Dialog, FoodVisual, IconButton, Input, Select } from '@/components/ui';
+import { Button, Checkbox, Dialog, FoodVisual, IconButton, Input, Select } from '@/components/ui';
 import { cn } from '@/lib/cn';
 import { daysBetween, formatDateFr, NBSP, pluralize, todayIso } from '@/lib/format';
 import { foodEmojiFor } from '@/lib/visual';
 import { CountdownPill } from './PantryItemCard';
-import { defaultExpiryKind, LOCATIONS, quantityText } from './utils';
+import { defaultExpiryKind, LOCATIONS, matchUndatedPantryItems, quantityText } from './utils';
 
 /** Exemples proposés dans la fenêtre de dictée. */
 export const DICTATION_EXAMPLES = [
@@ -22,6 +22,8 @@ export const DICTATION_EXAMPLES = [
 
 interface DraftRow extends PantryItemInput {
   key: string;
+  /** L'utilisateur préfère créer un nouvel article plutôt que dater celui déjà au placard. */
+  createNew?: boolean;
 }
 
 let rowSeq = 0;
@@ -35,13 +37,17 @@ export interface PantryQuickAddProps {
 /**
  * Saisie rapide des DLC : dictée (ou texte) → POST /pantry/parse → aperçu éditable
  * (libellé, date, emplacement, type, suppression d'une ligne) → « Tout ajouter » (POST /pantry/bulk).
+ * Une ligne datée qui correspond à un article déjà au placard SANS date (produits rangés à la fin des
+ * courses) date cet article (PATCH /pantry/:id) au lieu d'en créer un second, sauf avis contraire.
  */
 export function PantryQuickAdd({ open, onClose }: PantryQuickAddProps) {
   const parse = useParsePantry();
-  const bulk = useBulkAdd();
+  const quick = useQuickAddPantry();
+  const pantry = usePantry({}, { enabled: open });
   const [phase, setPhase] = useState<'dictate' | 'review'>('dictate');
   const [rows, setRows] = useState<DraftRow[]>([]);
   const [meta, setMeta] = useState<Pick<PantryParseResponse, 'transcript' | 'source' | 'notice'> | null>(null);
+  const matches = useMemo(() => matchUndatedPantryItems(rows, pantry.data ?? []), [rows, pantry.data]);
 
   // Chaque ouverture repart de la dictée, sans brouillon.
   const [wasOpen, setWasOpen] = useState(open);
@@ -69,20 +75,43 @@ export function PantryQuickAdd({ open, onClose }: PantryQuickAddProps) {
   };
 
   const addAll = async () => {
-    const items = rows
-      .map((r) => ({ ...r, label: r.label.replace(/\s+/g, ' ').trim() }))
-      .filter((r) => r.label)
-      .map(({ key: _key, dateText: _dateText, ...item }) => ({
+    const valid = rows.map((r) => ({ ...r, label: r.label.replace(/\s+/g, ' ').trim() })).filter((r) => r.label);
+    const dates: { rowKey: string; id: string; patch: { expiryDate: string; expiryKind: 'dlc' | 'ddm'; location: PantryLocation } }[] = [];
+    const items: PantryItemInput[] = [];
+    for (const r of valid) {
+      const match = r.createNew ? undefined : matches.get(r.key);
+      if (match && r.expiryDate) {
+        const location = r.location ?? match.location;
+        dates.push({ rowKey: r.key, id: match.id, patch: { expiryDate: r.expiryDate, expiryKind: r.expiryKind ?? defaultExpiryKind(location), location } });
+        continue;
+      }
+      const { key: _key, dateText: _dateText, createNew: _createNew, ...item } = r;
+      items.push({
         ...item,
         expiryDate: item.expiryDate || null,
         expiryKind: item.expiryDate ? (item.expiryKind ?? defaultExpiryKind(item.location ?? 'frigo')) : null,
-      }));
-    if (!items.length) return;
+      });
+    }
+    if (!dates.length && !items.length) return;
+    const doneRows = new Set<string>();
     try {
-      const created = await bulk.mutateAsync(items);
-      toast.success(`${pluralize(created.length, 'article ajouté', 'articles ajoutés')} au placard.`);
+      const res = await quick.mutateAsync({
+        dates: dates.map(({ id, patch }) => ({ id, patch })),
+        items,
+        onDated: (id) => {
+          const d = dates.find((x) => x.id === id);
+          if (d) doneRows.add(d.rowKey);
+        },
+      });
+      const parts = [
+        res.dated.length ? pluralize(res.dated.length, 'date ajoutée', 'dates ajoutées') : '',
+        res.created.length ? pluralize(res.created.length, 'article ajouté', 'articles ajoutés') : '',
+      ].filter(Boolean);
+      toast.success(`${parts.join(', ')} au placard.`);
       onClose();
     } catch (err) {
+      // Les dates déjà enregistrées ne sont pas renvoyées au prochain essai.
+      if (doneRows.size) setRows((list) => list.filter((r) => !doneRows.has(r.key)));
       toast.error(errorMessage(err));
     }
   };
@@ -108,8 +137,9 @@ export function PantryQuickAdd({ open, onClose }: PantryQuickAddProps) {
         open={open && phase === 'review'}
         rows={rows}
         setRows={setRows}
+        matches={matches}
         meta={meta}
-        busy={bulk.isPending}
+        busy={quick.isPending}
         onAddMore={() => setPhase('dictate')}
         onCancel={onClose}
         onConfirm={addAll}
@@ -126,6 +156,8 @@ interface ReviewDialogProps {
   open: boolean;
   rows: DraftRow[];
   setRows: (update: (rows: DraftRow[]) => DraftRow[]) => void;
+  /** Article sans date déjà au placard auquel chaque ligne se rapporte (par clé de ligne). */
+  matches: Map<string, PantryItemDto>;
   meta: Pick<PantryParseResponse, 'transcript' | 'source' | 'notice'> | null;
   busy: boolean;
   onAddMore: () => void;
@@ -133,7 +165,7 @@ interface ReviewDialogProps {
   onConfirm: () => void;
 }
 
-function ReviewDialog({ open, rows, setRows, meta, busy, onAddMore, onCancel, onConfirm }: ReviewDialogProps) {
+function ReviewDialog({ open, rows, setRows, matches, meta, busy, onAddMore, onCancel, onConfirm }: ReviewDialogProps) {
   const valid = rows.filter((r) => r.label.trim()).length;
   const patch = (key: string, p: Partial<DraftRow>) => setRows((list) => list.map((r) => (r.key === key ? { ...r, ...p } : r)));
   const remove = (key: string) => setRows((list) => list.filter((r) => r.key !== key));
@@ -183,7 +215,7 @@ function ReviewDialog({ open, rows, setRows, meta, busy, onAddMore, onCancel, on
           <AnimatePresence initial={false}>
             {rows.map((row, i) => (
               <motion.li key={row.key} layout initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, height: 0, marginTop: -12 }} transition={{ duration: 0.18 }}>
-                <ReviewRow row={row} index={i} onChange={(p) => patch(row.key, p)} onRemove={() => remove(row.key)} />
+                <ReviewRow row={row} index={i} match={matches.get(row.key)} onChange={(p) => patch(row.key, p)} onRemove={() => remove(row.key)} />
               </motion.li>
             ))}
           </AnimatePresence>
@@ -204,7 +236,7 @@ function ReviewDialog({ open, rows, setRows, meta, busy, onAddMore, onCancel, on
   );
 }
 
-function ReviewRow({ row, index, onChange, onRemove }: { row: DraftRow; index: number; onChange: (p: Partial<DraftRow>) => void; onRemove: () => void }) {
+function ReviewRow({ row, index, match, onChange, onRemove }: { row: DraftRow; index: number; match?: PantryItemDto; onChange: (p: Partial<DraftRow>) => void; onRemove: () => void }) {
   const uid = useId().replace(/:/g, '');
   const today = todayIso();
   const daysLeft = row.expiryDate ? daysBetween(today, row.expiryDate) : null;
@@ -281,6 +313,15 @@ function ReviewRow({ row, index, onChange, onRemove }: { row: DraftRow; index: n
           ))}
         </div>
       </div>
+      {match && row.expiryDate && (
+        <Checkbox
+          className="mt-2"
+          checked={!row.createNew}
+          onChange={(v) => onChange({ createNew: !v })}
+          label={`Dater «${NBSP}${match.label}${quantityText(match) ? ` (${quantityText(match)})` : ''}${NBSP}», déjà au placard`}
+          description={row.createNew ? 'Un nouvel article sera ajouté à côté.' : 'Pas de doublon : la date est ajoutée à l’article rangé sans date.'}
+        />
+      )}
     </div>
   );
 }

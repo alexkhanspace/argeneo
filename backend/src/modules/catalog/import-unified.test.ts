@@ -2,11 +2,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import ExcelJS from 'exceljs';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { CatalogImportDto, CatalogStats, Paged, ProductDetail, ProductSummary } from '@shared/api-types';
 import { addDays, todayParis } from '../../lib/dates';
 import { createTestContext, type TestClient, type TestContext } from '../../test/helpers';
-import { importCatalogFile, MISSING_SOURCE_MESSAGE } from './import';
+import { importCatalogFile, inspectCatalogFile, MISSING_SOURCE_MESSAGE } from './import';
+import { readCatalogRecords } from './reader';
 import { getProductSummaries, listPromos, searchProducts } from './service';
 
 /**
@@ -418,5 +419,46 @@ describe('import par l’API (Excel, CSV, source facultative)', () => {
     expect(bad.statusCode).toBe(400);
     expect(bad.json().error.message).toMatch(/Fichier non reconnu/);
     expect((await upload(legacy, 'm.csv', { source: 'picard' })).statusCode).toBe(400);
+  });
+});
+
+describe('fichiers temporaires d’exceljs', () => {
+  it('une feuille placée avant sharedStrings.xml (ordre d’Excel) ne laisse ni copie ni descripteur ouvert', async () => {
+    // Écrit AVANT de rediriger TMPDIR : l'écriture exceljs a ses propres fichiers temporaires.
+    const xlsx = await writeXlsx('belfort_tmp.xlsx', v1Rows());
+    const zip = fs.readFileSync(xlsx).toString('latin1');
+    expect(zip.indexOf('xl/worksheets/sheet1.xml')).toBeLessThan(zip.indexOf('xl/sharedStrings.xml'));
+    const dedicated = fs.mkdtempSync(path.join(tmpDir, 'exceljs-'));
+    const openFds = () =>
+      fs.existsSync('/proc/self/fd')
+        ? fs.readdirSync('/proc/self/fd').filter((fd) => {
+            try {
+              return fs.readlinkSync(`/proc/self/fd/${fd}`).startsWith(dedicated);
+            } catch {
+              return false;
+            }
+          })
+        : [];
+    const prev = process.env.TMPDIR;
+    process.env.TMPDIR = dedicated;
+    try {
+      expect(os.tmpdir()).toBe(dedicated);
+      // En-tête seul (contrôle avant la réponse 202).
+      expect((await inspectCatalogFile(xlsx, 'belfort_tmp.xlsx')).format).toBe('xlsx');
+      expect(fs.readdirSync(dedicated)).toEqual([]);
+      // Lecture interrompue au milieu de la feuille.
+      let n = 0;
+      for await (const _rec of readCatalogRecords(xlsx, 'xlsx')) if (++n === 3) break;
+      expect(fs.readdirSync(dedicated)).toEqual([]);
+      // Import complet (en-tête puis toutes les lignes).
+      const res = await importCatalogFile(ctx.db, { filePath: xlsx, filename: 'belfort_tmp.xlsx' });
+      expect(res).toMatchObject({ status: 'done', rowsTotal: 18 });
+      expect(fs.readdirSync(dedicated)).toEqual([]);
+      // Les descripteurs des copies sont fermés par exceljs (de façon asynchrone).
+      await vi.waitFor(() => expect(openFds()).toEqual([]), { timeout: 2000, interval: 20 });
+    } finally {
+      if (prev === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = prev;
+    }
   });
 });

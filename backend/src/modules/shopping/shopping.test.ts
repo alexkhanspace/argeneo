@@ -324,8 +324,26 @@ describe('génération depuis le menu', () => {
     expect(gone.items.map((i) => i.label)).not.toContain('Pâte brisée');
     M.quiche = await planMeal(addDays(W(1), 1), 'dinner', R.quiche);
     const back = await generate(W(1));
-    expect(line(back, 'Crème fraîche')).toMatchObject({ id: creme.id, checked: true, packages: 2 });
+    // Le besoin dépasse ce qui est déjà dans le caddie : la ligne cochée reste telle quelle,
+    // le complément est ajouté non coché (sinon le second paquet ne serait jamais pris).
+    const cremes = back.items.filter((i) => i.label === 'Crème fraîche');
+    expect(cremes).toHaveLength(2);
+    expect(cremes.find((i) => i.checked)).toMatchObject({ id: creme.id, packages: 1, neededQty: 200 });
+    const complement = cremes.find((i) => !i.checked)!;
+    expect(complement).toMatchObject({ source: 'menu', packages: 1, neededQty: 200, estimatedCents: 145, note: 'Complément de la ligne déjà cochée.' });
+    expect(plain(complement.quantityText)).toBe('1 paquet · 20 cl nécessaires');
+    expect(back.lastGeneration?.keptCheckedCount).toBe(1);
     expect(line(back, 'Pâte brisée').checked).toBe(false);
+    // Régénérer à l'identique : le complément est réutilisé, pas dupliqué.
+    const again = await generate(W(1));
+    expect(again.items.filter((i) => i.label === 'Crème fraîche').map((i) => [i.id, i.checked, i.packages]).sort()).toEqual(
+      [[creme.id, true, 1], [complement.id, false, 1]].sort(),
+    );
+    // Complément coché à son tour : plus rien à ajouter.
+    expect((await owner.patch(`/api/shopping/items/${complement.id}`, { checked: true })).statusCode).toBe(200);
+    const both = await generate(W(1));
+    expect(both.items.filter((i) => i.label === 'Crème fraîche').map((i) => i.checked)).toEqual([true, true]);
+    expect((await owner.patch(`/api/shopping/items/${complement.id}`, { checked: false })).statusCode).toBe(200);
   });
 
   it('sans remplacement, additionne les besoins aux lignes « menu » existantes', async () => {
@@ -336,8 +354,12 @@ describe('génération depuis le menu', () => {
     expect(merged.items.filter((i) => i.label === 'Crème fraîche')).toHaveLength(2);
     const reset = await generate(W(1));
     expect(line(reset, 'Penne')).toMatchObject({ neededQty: 400, packages: 1 });
-    expect(reset.items.filter((i) => i.label === 'Crème fraîche')).toHaveLength(1);
-    expect(reset.items.filter((i) => i.source === 'menu')).toHaveLength(5);
+    // Crème cochée (1 paquet) + complément non coché (1 paquet).
+    expect(reset.items.filter((i) => i.label === 'Crème fraîche').map((i) => [i.checked, i.packages, i.neededQty])).toEqual([
+      [true, 1, 200],
+      [false, 1, 200],
+    ]);
+    expect(reset.items.filter((i) => i.source === 'menu')).toHaveLength(6);
   });
 
   it('ne compte pas les repas passés, sauf includePastMeals', async () => {
@@ -352,7 +374,7 @@ describe('génération depuis le menu', () => {
     expect(withPast.items.map((i) => i.label)).toEqual(expect.arrayContaining(['Œufs', 'Ciboulette']));
     const restored = await generate(W(1));
     expect(restored.weekStartDate).toBe(W(1));
-    expect(restored.items.filter((i) => i.source === 'menu')).toHaveLength(5);
+    expect(restored.items.filter((i) => i.source === 'menu')).toHaveLength(6); // dont le complément de crème
   });
 });
 
@@ -499,7 +521,8 @@ describe('export', () => {
     const text = plain(res.body)!;
     expect(text).toContain(`🛒 ${plain(list.title)}`);
     expect(text).toContain('🥛 Crèmerie & œufs');
-    expect(text).toContain('☑ Crème fraîche [CREME FRAICHE EPAISSE 20CL] — 2 paquets · 40 cl nécessaires — 2,90 €');
+    expect(text).toContain('☑ Crème fraîche [CREME FRAICHE EPAISSE 20CL] — 1 paquet · 20 cl nécessaires — 1,45 €');
+    expect(text).toContain('☐ Crème fraîche [CREME FRAICHE EPAISSE 20CL] — 1 paquet · 20 cl nécessaires — 1,45 € · Complément de la ligne déjà cochée.');
     expect(text).toContain('☐ Penne [PENNE RIGATE 500G] — 1 paquet · 400 g nécessaires — 1,29 €');
     expect(text).toContain('☐ Liquide vaisselle — le grand modèle · parfum citron');
     expect(text).toMatch(/Total estimé : [\d ]+,\d\d € \(alimentaire : .* · non alimentaire : .*\)/);
@@ -518,7 +541,8 @@ describe('export', () => {
     expect(res.body.charCodeAt(0)).toBe(0xfeff);
     const rows = res.body.slice(1).split('\r\n');
     expect(rows[0]).toBe('rayon;article;quantité;paquets;prix unitaire;total;coché');
-    expect(rows).toContain('Crèmerie & œufs;Crème fraîche [CREME FRAICHE EPAISSE 20CL];2 paquets · 40 cl nécessaires;2;1,45;2,90;oui');
+    expect(rows).toContain('Crèmerie & œufs;Crème fraîche [CREME FRAICHE EPAISSE 20CL];1 paquet · 20 cl nécessaires;1;1,45;1,45;oui');
+    expect(rows).toContain('Crèmerie & œufs;Crème fraîche [CREME FRAICHE EPAISSE 20CL];1 paquet · 20 cl nécessaires;1;1,45;1,45;non');
     expect(rows).toContain('Maison & bazar;"Piles ""AA""; et AAA";;1;;;non');
     expect(rows.at(-1)).toBe('');
     expect(rows).toHaveLength(list.items.length + 2); // en-tête + articles + fin de ligne finale
@@ -614,21 +638,20 @@ describe('fin des courses', () => {
     expect(done.completedAt).toBeTruthy();
     expect(done.actualCents).toBe(4590);
     expect(done.completion?.expenseId).toBeTruthy();
-    expect(done.completion?.pantryItemsCreated).toBe(2); // penne + crème fraîche (cochées, alimentaires)
+    // Lignes « menu » : seul le reste après les repas prévus va au placard (penne : 500 g achetés,
+    // 400 g prévus ; crème : 1 paquet pour 20 cl prévus, rien ne reste).
+    expect(done.completion?.pantryItemsCreated).toBe(1);
 
     const expenses: ExpenseDto[] = (await owner.get('/api/expenses')).json();
     expect(expenses.find((e) => e.id === done.completion?.expenseId)).toMatchObject({ amountCents: 4590, listId: list.id, weekStart: W(1), date: TODAY });
 
     const pantry: PantryItemDto[] = (await owner.get('/api/pantry')).json();
     const fromShop = pantry.filter((p) => p.addedVia === 'shopping');
-    expect(fromShop.map((p) => [p.label, p.quantity, p.unit, p.location]).sort()).toEqual([
-      ['Crème fraîche', 400, 'ml', 'frigo'],
-      ['Penne', 500, 'g', 'placard'],
-    ]);
+    expect(fromShop.map((p) => [p.label, p.quantity, p.unit, p.location, p.expiryDate])).toEqual([['Penne', 100, 'g', 'placard', null]]);
     expect(pantry.some((p) => /lessive/i.test(p.label))).toBe(false);
 
     const ev = await events('list_completed');
-    expect(ev.at(-1)!.payload).toMatchObject({ listId: list.id, actualTotalCents: 4590, checkedCount: 3, pantryCount: 2, expenseId: done.completion?.expenseId });
+    expect(ev.at(-1)!.payload).toMatchObject({ listId: list.id, actualTotalCents: 4590, checkedCount: 3, pantryCount: 1, expenseId: done.completion?.expenseId });
 
     expect((await owner.post(`/api/shopping/lists/${list.id}/complete`, {})).statusCode).toBe(409);
     expect((await owner.post(`/api/shopping/lists/${list.id}/items`, { label: 'Pain' })).statusCode).toBe(409);
@@ -703,5 +726,80 @@ describe('isolation entre foyers', () => {
     const after = await current();
     expect(after.items.map((i) => i.id)).toEqual(mine.items.map((i) => i.id));
     expect(after.items[0].checked).toBe(item.checked);
+  });
+});
+
+describe('placard tenu à jour par les courses', () => {
+  it('ce qui est prévu pour les repas est réputé mangé : listes suivantes complètes, repas annulé compté une fois', async () => {
+    const [farfalle, poulet] = await seedProducts(ctx.db, [
+      { label: 'FARFALLE 500G', priceCents: 99, packQty: 500, packUnit: 'g', rayon: 'epicerie_salee' },
+      { label: 'FILET DE POULET 600G', priceCents: 899, packQty: 600, packUnit: 'g', rayon: 'boucherie' },
+    ]);
+    await addRecipe('farfallePoulet', {
+      title: 'Farfalle au poulet',
+      servings: 4,
+      prepMinutes: 10,
+      cookMinutes: 15,
+      ingredients: [
+        { name: 'farfalle', quantity: 400, unit: 'g' },
+        { name: 'filet de poulet', quantity: 600, unit: 'g' },
+        { name: 'parmesan', quantity: 60, unit: 'g' },
+      ],
+      steps: [{ text: 'Cuire, mélanger.' }],
+    });
+    await link('farfalle', farfalle);
+    await link('filet de poulet', poulet);
+    const parmesan = (await owner.post('/api/pantry', { label: 'Parmesan', productId: P.parmesan, quantity: 100, unit: 'g', location: 'frigo' })).json() as PantryItemDto;
+    const m1 = await planMeal(W(3), 'dinner', R.farfallePoulet);
+    const m2 = await planMeal(addDays(W(3), 1), 'dinner', R.farfallePoulet);
+    const m3 = await planMeal(addDays(W(3), 2), 'dinner', R.farfallePoulet);
+    const available = async (key: string) => {
+      const rows: PantryItemDto[] = (await owner.get('/api/pantry')).json();
+      return rows.filter((p) => p.ingredientKey === key).reduce((s, p) => s + (p.quantityBase ?? 0), 0);
+    };
+
+    // 1. Courses de la semaine : tout est pris, le placard est tenu à jour.
+    const list = await generate(W(3));
+    const menu = list.items.filter((i) => i.source === 'menu');
+    expect(menu.map((i) => [i.label, i.neededQty, i.packages]).sort()).toEqual([
+      ['Farfalle', 1200, 3],
+      ['Filet de poulet', 1800, 3],
+      ['Parmesan', 80, 1],
+    ]);
+    for (const i of menu) expect((await owner.patch(`/api/shopping/items/${i.id}`, { checked: true })).statusCode).toBe(200);
+    const done: ShoppingListDetail = (await owner.post(`/api/shopping/lists/${list.id}/complete`, { moveToPantry: true })).json();
+    expect(done.completion?.pantryItemsCreated).toBe(2);
+    const fromShop = ((await owner.get('/api/pantry')).json() as PantryItemDto[]).filter((p) => p.addedVia === 'shopping' && ['farfalle', 'parmesan', 'filet de poulet'].includes(p.ingredientKey ?? ''));
+    // Restes après les 3 repas prévus : 1500 − 1200 g de farfalle, 100 − 80 g de parmesan ; pas de poulet.
+    expect(fromShop.map((p) => [p.label, p.quantity, p.unit, p.location]).sort()).toEqual([
+      ['Farfalle', 300, 'g', 'placard'],
+      ['Parmesan', 20, 'g', 'frigo'],
+    ]);
+    // Le parmesan du placard a servi à ces repas : consommé.
+    expect(((await owner.get(`/api/pantry?status=all`)).json() as PantryItemDto[]).find((p) => p.id === parmesan.id)?.status).toBe('used');
+    expect((await events('list_completed')).at(-1)!.payload).toMatchObject({ listId: list.id, pantryCount: 2, pantryUsedCount: 1 });
+
+    // 2. Repas cuisiné. Nouvelle liste pour la même semaine : les repas restants sont déjà pourvus.
+    expect((await owner.post(`/api/meals/${m1}/cooked`, { cooked: true })).statusCode).toBe(200);
+    const same = await generate(W(3));
+    expect(same.lastGeneration?.mealCount).toBe(2);
+    expect(same.items.filter((i) => i.source === 'menu')).toEqual([]);
+    expect(same.lastGeneration).not.toHaveProperty('pantryUse');
+
+    // 3. La semaine suivante, la liste contient bien ce qui a été acheté puis mangé.
+    await planMeal(W(4), 'dinner', R.farfallePoulet);
+    const next = await generate(W(4));
+    expect(next.items.filter((i) => i.source === 'menu').map((i) => [i.label, i.neededQty]).sort()).toEqual([
+      ['Farfalle', 100],
+      ['Filet de poulet', 600],
+      ['Parmesan', 40],
+    ]);
+
+    // 4. Repas annulé : ses ingrédients vont au placard, une seule fois.
+    expect((await owner.post(`/api/meals/${m2}/skip`, { action: 'cancel' })).statusCode).toBe(200);
+    expect(await available('farfalle')).toBe(700);
+    expect(await available('filet de poulet')).toBe(600);
+    expect(await available('parmesan')).toBe(80);
+    expect(m3).toBeTruthy();
   });
 });

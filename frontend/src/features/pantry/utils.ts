@@ -163,3 +163,72 @@ export function recipeSearchTerm(item: Pick<PantryItemDto, 'label' | 'ingredient
   if (!words.length) return null;
   return words.slice(0, 2).join(' ');
 }
+
+// ---------------------------------------------------------------------------
+// Rapprochement d'un libellé dicté avec un article déjà au placard
+// ---------------------------------------------------------------------------
+
+const KEY_STOP_PREFIXES = /^(de |d'|du |des |la |le |les |l'|un |une )+/;
+const KEY_LINK_WORDS = new Set(['de', 'd', 'a', 'au', 'aux', 'en', 'et']);
+
+/** Singulier approximatif d'un mot français (même règle que le serveur). */
+function singularFr(word: string): string {
+  if (word.length <= 3) return word;
+  if (/(eaux|aux)$/.test(word) && !/^(noix)$/.test(word)) return word.replace(/x$/, '');
+  if (/[^s]s$/.test(word) && !/(ss|us|is|os)$/.test(word)) return word.slice(0, -1);
+  if (/x$/.test(word) && !/^(noix|prix|riz)$/.test(word)) return word.slice(0, -1);
+  return word;
+}
+
+/**
+ * Clé d'ingrédient d'un libellé, calculée comme `ingredientKey` côté serveur (backend/src/domain/units.ts) :
+ * « Les carottes » -> « carotte », « Œufs frais » -> « oeuf frais ». Sert à retrouver l'article du placard
+ * (PantryItemDto.ingredientKey) auquel une date dictée se rapporte.
+ */
+export function pantryMatchKey(label: string): string | null {
+  let s = label
+    .replace(/œ/g, 'oe')
+    .replace(/Œ/g, 'OE')
+    .replace(/æ/g, 'ae')
+    .replace(/Æ/g, 'AE')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[’']/g, "'")
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/[^a-z0-9' -]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  s = s.replace(KEY_STOP_PREFIXES, '');
+  const key = s
+    .split(' ')
+    .map((w, i) => (i === 0 || !KEY_LINK_WORDS.has(w) ? singularFr(w) : w))
+    .join(' ')
+    .trim();
+  return key || null;
+}
+
+/**
+ * Article disponible SANS date auquel chaque ligne datée se rapporte (même clé d'ingrédient ou même
+ * produit) : typiquement les produits rangés au placard à la fin des courses. Un article sert au plus
+ * à une ligne. Renvoie, par clé de ligne, l'article à dater.
+ */
+export function matchUndatedPantryItems<R extends { key: string; label: string; productId?: number | null; expiryDate?: IsoDate | null }>(
+  rows: R[],
+  items: PantryItemDto[],
+): Map<string, PantryItemDto> {
+  const out = new Map<string, PantryItemDto>();
+  const taken = new Set<string>();
+  const undated = items.filter((i) => i.status === 'available' && !i.expiryDate);
+  if (!undated.length) return out;
+  const itemKey = new Map(undated.map((i) => [i.id, i.ingredientKey ?? pantryMatchKey(i.label)]));
+  for (const row of rows) {
+    if (!row.expiryDate || !row.label.trim()) continue;
+    const key = pantryMatchKey(row.label);
+    const match = undated.find((i) => !taken.has(i.id) && ((row.productId != null && i.product?.id === row.productId) || (key !== null && itemKey.get(i.id) === key)));
+    if (!match) continue;
+    taken.add(match.id);
+    out.set(row.key, match);
+  }
+  return out;
+}

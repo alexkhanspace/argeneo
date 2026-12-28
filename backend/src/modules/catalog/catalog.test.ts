@@ -168,6 +168,26 @@ describe('import CSV', () => {
     expect((await owner.patch(`/api/catalog/products/${id}`, { unknownField: 1 })).statusCode).toBe(400);
     expect((await owner.get('/api/catalog/products/abc')).statusCode).toBe(400);
   });
+
+  it('un produit Leclerc (partagé par tous les foyers) ne se corrige que par l’administrateur', async () => {
+    const member = await ctx.signupMember(owner);
+    expect(member.me.user.isAdmin).not.toBe(true);
+    const id = await productIdByEan('3999990000024');
+    const before = await ctx.db.one('SELECT pack_qty, pack_unit, pack_source, rayon, rayon_manual, is_food FROM products WHERE id = $1', [id]);
+    for (const body of [{ packQty: 5, packUnit: 'g' }, { rayon: 'animaux' }, { isFood: false }, { packQty: null }, {}]) {
+      const res = await member.patch(`/api/catalog/products/${id}`, body);
+      expect(res.statusCode).toBe(403);
+      expect(res.json().error.message).toMatch(/administrateur/);
+    }
+    const after = await ctx.db.one('SELECT pack_qty, pack_unit, pack_source, rayon, rayon_manual, is_food FROM products WHERE id = $1', [id]);
+    expect(after).toEqual(before);
+    // Un produit perso du foyer reste modifiable par tout membre.
+    const perso = (await member.post('/api/catalog/products', { label: 'Confiture maison 350 g', rayon: 'petit_dejeuner', priceCents: 250 })).json() as ProductDetail;
+    const upd = await member.patch(`/api/catalog/products/${perso.id}`, { packQty: 400, packUnit: 'g', rayon: 'epicerie_sucree' });
+    expect(upd.statusCode).toBe(200);
+    expect(upd.json()).toMatchObject({ packQty: 400, rayon: 'epicerie_sucree' });
+    expect((await member.del(`/api/catalog/products/${perso.id}`)).statusCode).toBe(204);
+  });
 });
 
 describe('import par l’API', () => {

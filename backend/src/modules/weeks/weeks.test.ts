@@ -117,6 +117,8 @@ beforeAll(async () => {
   paul = (await owner.post('/api/persons', { name: 'Paul', birthYear: year - 40, sex: 'm', weightKg: 80, heightCm: 180, activityLevel: 'active' })).json();
   zoe = (await owner.post('/api/persons', { name: 'Zoé', birthYear: year - 38, sex: 'f', dislikes: ['champignons'] })).json();
   expect((await owner.patch('/api/household', { weeklyBudgetCents: 15000 })).statusCode).toBe(200);
+  // Limites de temps explicites : les menus générés ne dépendent pas des valeurs par défaut.
+  expect((await owner.patch('/api/household', { settings: { weekdayMaxMinutes: 45, weekendMaxMinutes: 120 } })).statusCode).toBe(200);
 
   const [spaghetti, pesto, creme, lardons, sel] = await seedProducts(ctx.db, [
     { label: 'SPAGHETTI N°5 500G', priceCents: 150, packQty: 500, packUnit: 'g', rayon: 'epicerie_salee' },
@@ -311,7 +313,7 @@ describe('repas — recette, coût estimé, avertissements, restes', () => {
     const dto: MealDto = (await owner.patch(`/api/meals/${m.id}`, { recipeId: recipes['Risotto aux champignons'] })).json();
     expect(dto.warnings).toContain('Zoé n’aime pas\u00a0: champignons.');
     expect(dto.warnings.some((x) => x.includes('au-delà de votre limite du soir en semaine (30\u00a0min)'))).toBe(true);
-    await owner.patch('/api/household', { settings: { weekdayMaxMinutes: null } });
+    await owner.patch('/api/household', { settings: { weekdayMaxMinutes: 45 } });
   });
 
   it('recette d’un autre foyer ou inconnue : 404 ; type incompatible : 400', async () => {
@@ -723,6 +725,56 @@ describe('cuisiné / non cuisiné', () => {
     // Replanifier un repas non cuisiné le remet à venir.
     const re: MealDto = (await owner.patch(`/api/meals/${m.id}`, { recipeId: recipes.pesto })).json();
     expect(re).toMatchObject({ status: 'planned', skippedAction: null, skippedReason: null });
+  });
+
+  it('reporter vers un plat saisi sans recette ou un repas libre : il est décalé, pas écrasé', async () => {
+    const w = await week(W(8));
+    const mon = meal(w, W(8), 'dinner');
+    const tue = meal(w, addDays(W(8), 1), 'dinner');
+    const wed = meal(w, addDays(W(8), 2), 'dinner');
+    const thu = meal(w, addDays(W(8), 3), 'dinner');
+    const fri = meal(w, addDays(W(8), 4), 'dinner');
+    expect((await owner.patch(`/api/meals/${mon.id}`, { recipeId: recipes.pesto })).statusCode).toBe(200);
+    expect((await owner.patch(`/api/meals/${tue.id}`, { recipeId: null, titleOverride: 'Raclette chez Mamie' })).statusCode).toBe(200);
+    expect((await owner.patch(`/api/meals/${wed.id}`, { kind: 'free', titleOverride: 'Pizza maison' })).statusCode).toBe(200);
+    for (const m of [thu, fri]) expect((await owner.patch(`/api/meals/${m.id}`, { recipeId: null, titleOverride: null })).statusCode).toBe(200);
+
+    const res = await owner.post(`/api/meals/${mon.id}/skip`, { action: 'postpone', targetDate: addDays(W(8), 1), targetSlot: 'dinner' });
+    expect(res.statusCode, res.body).toBe(200);
+    const body: SkipMealResponse = res.json();
+    expect(body.movedTo).toMatchObject({ id: tue.id, titleOverride: null });
+    expect(body.movedTo?.recipe?.id).toBe(recipes.pesto);
+    expect(body.displaced).toMatchObject({ id: thu.id, kind: 'recipe', titleOverride: 'Raclette chez Mamie', recipe: null });
+
+    // Repas libre : même chose (décalé au prochain dîner « à planifier »).
+    const again: SkipMealResponse = (await owner.post(`/api/meals/${tue.id}/skip`, { action: 'postpone', targetDate: addDays(W(8), 2), targetSlot: 'dinner' })).json();
+    expect(again.movedTo).toMatchObject({ id: wed.id, kind: 'recipe', titleOverride: null });
+    expect(again.displaced).toMatchObject({ id: fri.id, kind: 'free', titleOverride: 'Pizza maison' });
+    const titles = allMeals(await week(W(8))).map((m) => m.titleOverride);
+    expect(titles).toEqual(expect.arrayContaining(['Raclette chez Mamie', 'Pizza maison']));
+  });
+
+  it('deux demandes simultanées : une seule annulation, ingrédients mis au placard une fois', async () => {
+    const w = await week(W(8));
+    const sat = meal(w, addDays(W(8), 5), 'dinner');
+    expect((await owner.patch(`/api/meals/${sat.id}`, { recipeId: recipes.fraiche })).statusCode).toBe(200);
+    const countPantry = async () => (await ctx.db.one<{ n: number }>("SELECT count(*)::int AS n FROM pantry_items WHERE household_id = $1 AND added_via = 'skipped_meal'", [hid])).n;
+    const countEvents = async () => (await events('meal_skipped')).filter((e) => e.payload.mealId === sat.id).length;
+    const pantryBefore = await countPantry();
+    const results = await Promise.all([
+      owner.post(`/api/meals/${sat.id}/skip`, { action: 'cancel' }),
+      owner.post(`/api/meals/${sat.id}/skip`, { action: 'cancel' }),
+    ]);
+    expect(results.map((r) => r.statusCode).sort()).toEqual([200, 409]);
+    expect((await countPantry()) - pantryBefore).toBe(3); // spaghetti, crème fraîche, lardons : une seule fois
+    expect(await countEvents()).toBe(1);
+
+    // Cuisiné deux fois en même temps : un seul événement.
+    const sun = meal(w, addDays(W(8), 6), 'dinner');
+    expect((await owner.patch(`/api/meals/${sun.id}`, { recipeId: recipes.pesto })).statusCode).toBe(200);
+    const cooked = await Promise.all([owner.post(`/api/meals/${sun.id}/cooked`, { cooked: true }), owner.post(`/api/meals/${sun.id}/cooked`, { cooked: true })]);
+    expect(cooked.map((r) => r.statusCode)).toEqual([200, 200]);
+    expect((await events('meal_cooked')).filter((e) => e.payload.mealId === sun.id)).toHaveLength(1);
   });
 });
 

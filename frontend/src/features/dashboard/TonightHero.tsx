@@ -66,6 +66,9 @@ export function TonightHero({ meal, week, slots, persons, next, today }: Tonight
   const present = persons.filter((p) => meal.presentPersonIds.includes(p.id));
   const cooked = meal.status === 'cooked';
   const canCook = meal.kind === 'recipe' && !!meal.recipe && meal.status !== 'skipped';
+  // Le héros peut montrer le repas de demain (soir passé, repas du soir annulé) : « Cuisiné » et
+  // « Pas cuisiné » n'ont de sens qu'une fois le jour venu (même règle que la fiche repas).
+  const reached = meal.date <= today;
   const pending = markCooked.isPending;
   const familyRating = meal.feedback.find((f) => f.personId === null)?.rating ?? null;
 
@@ -183,7 +186,7 @@ export function TonightHero({ meal, week, slots, persons, next, today }: Tonight
                 </Button>
               </div>
             </motion.div>
-          ) : canCook ? (
+          ) : canCook && reached ? (
             <div className="grid grid-cols-2 gap-2 sm:flex sm:items-center">
               <Button tone="basil" leftIcon={<Check />} onClick={() => toggleCooked(true)} loading={pending} className="sm:min-w-40">
                 Cuisiné
@@ -196,6 +199,20 @@ export function TonightHero({ meal, week, slots, persons, next, today }: Tonight
                   Voir la recette
                 </LinkButton>
               )}
+            </div>
+          ) : canCook ? (
+            <div className="flex flex-col items-start gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <p className="text-sm text-ink-soft">Au menu {mealMoment(meal.date, meal.slot, today)} : vous pourrez le marquer comme cuisiné le jour venu.</p>
+              <div className="flex flex-wrap items-center gap-2">
+                {meal.recipe && (
+                  <LinkButton to={`/recettes/${meal.recipe.id}`} variant="ghost" size="sm" leftIcon={<BookOpen />}>
+                    Voir la recette
+                  </LinkButton>
+                )}
+                <LinkButton to={weekLink} variant="outline" size="sm" rightIcon={<ArrowRight />}>
+                  Voir la semaine
+                </LinkButton>
+              </div>
             </div>
           ) : (
             <div className="flex flex-col items-start gap-3 sm:flex-row sm:items-center sm:justify-between">

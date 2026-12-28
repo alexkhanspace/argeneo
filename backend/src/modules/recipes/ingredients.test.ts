@@ -20,7 +20,7 @@ import { parseDurationFr, parseRecipeTextFallback } from './fallback';
 import { parseRecipeDraft } from './draft';
 import { frTypo } from './typo';
 import { pickCandidate, searchTextForKey } from './matching';
-import { quantityCost, soldByPiece } from './pricing';
+import { pricePerThousand, quantityCost, soldByPiece } from './pricing';
 import { RecipeInputSchema } from './schemas';
 import { STARTER_RECIPES } from './starter';
 import type { ProductSummary } from '@shared/api-types';
@@ -382,6 +382,34 @@ describe('rapprochement : choix du candidat', () => {
     expect(quantityCost(2, 'piece', null, poivron, 150)).toBe(190);
     expect(quantityCost(300, 'g', 'g', poivron, 150)).toBeNull();
     expect(quantityCost(4, 'piece', 'brin', product(10, { label: 'THYM', rayon: 'condiments_sauces', packQty: null, packUnit: null }), 1)).toBeNull();
+  });
+  it('herbes fraîches : une pièce du produit est un bouquet ou un pot, pas un brin', () => {
+    const bouquet = product(20, { label: 'Persil frais (bouquet)', rayon: 'fruits_legumes', priceCents: 99, packQty: 1, packUnit: 'piece' });
+    const pot = product(21, { label: 'Basilic frais (pot)', rayon: 'fruits_legumes', priceCents: 199, packQty: 1, packUnit: 'piece' });
+    const barquette = product(22, { label: 'PERSIL PLAT LES CRUDETTES.11G', rayon: 'fruits_legumes', priceCents: 129, packQty: 11, packUnit: 'g' });
+    // 3 c. à soupe (45 ml ≈ 9 g) : 9/30 du bouquet ; 6 feuilles (6 g) : 6/20 du pot ; 1 botte : 1 bouquet.
+    expect(quantityCost(45, 'ml', 'cas', bouquet, 1, { key: 'persil plat', unit: 'cas' })).toBe(30);
+    expect(quantityCost(6, 'piece', 'feuille', pot, 1, { key: 'basilic', unit: 'feuille' })).toBe(60);
+    expect(quantityCost(1, 'piece', 'botte', bouquet, 1, { key: 'persil', unit: 'botte' })).toBe(99);
+    expect(quantityCost(45, 'ml', 'cas', barquette, 1, { key: 'persil plat', unit: 'cas' })).toBe(106);
+    // Sans clé (ancien comportement) : 45 « pièces ».
+    expect(quantityCost(45, 'ml', 'cas', bouquet, 1)).toBe(4455);
+  });
+  it('pièces comptées : l’élément réel du lot prime sur le poids estimé, pas sur une valeur saisie', () => {
+    const steaks = product(30, { label: 'Steaks hachés 5 % MG (4 × 100 g)', rayon: 'boucherie', priceCents: 499, packQty: 400, packUnit: 'g', packCount: 4 });
+    expect(quantityCost(4, 'piece', null, steaks, 125, { key: 'steak hache', unit: null })).toBe(499);
+    expect(quantityCost(4, 'piece', null, steaks, 180, { key: 'steak hache', unit: null })).toBe(898);
+    const jambon = product(31, { label: 'JAMBON SUPERIEUR AC 4T VPF 160', rayon: 'charcuterie_traiteur', priceCents: 199, packQty: 160, packUnit: 'g', packCount: 4 });
+    expect(quantityCost(4, 'piece', 'tranche', jambon, 45, { key: 'jambon blanc', unit: 'tranche' })).toBe(199);
+    // Gousses d'une tête d'ail : l'élément du lot (une tête) n'est pas une gousse.
+    const ail = product(32, { label: 'AIL BLANC 3X80G', rayon: 'fruits_legumes', priceCents: 199, packQty: 240, packUnit: 'g', packCount: 3 });
+    expect(quantityCost(2, 'piece', 'gousse', ail, 5, { key: 'ail', unit: 'gousse' })).toBe(8);
+  });
+  it('coût au prix payé (remise immédiate), comparaison au prix en rayon', () => {
+    const promo = product(40, { label: 'FARFALLE 500G', priceCents: 100, effectivePriceCents: 50, packQty: 500, packUnit: 'g' });
+    expect(quantityCost(400, 'g', 'g', promo, null)).toBe(40);
+    expect(quantityCost(400, 'g', 'g', promo, null, { shelfPrice: true })).toBe(80);
+    expect(pricePerThousand(promo, 'g', 'g', null)).toBe(200);
   });
   it('termes de recherche', () => {
     expect(searchTextForKey(keyOf('tomates concassées'))).toBe('concasse tomate');

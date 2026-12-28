@@ -88,6 +88,21 @@ async function releaseLeftovers(db: Queryable, householdId: Uuid, sourceId: Uuid
   );
 }
 
+/**
+ * Passe un repas « prévu » à un autre statut, seulement s'il l'est encore (deux demandes
+ * simultanées : la seconde échoue au lieu de refaire l'action) ; 409 sinon.
+ */
+async function updatePlannedMeal(db: Queryable, householdId: Uuid, mealId: Uuid, set: string, params: unknown[] = []): Promise<void> {
+  const done = await db.maybeOne<{ id: Uuid }>(
+    `UPDATE meals SET ${set}, updated_at = now() WHERE id = $1 AND household_id = $2 AND status = 'planned' RETURNING id`,
+    [mealId, householdId, ...params],
+  );
+  if (done) return;
+  const cur = await db.maybeOne<{ status: string }>('SELECT status FROM meals WHERE id = $1 AND household_id = $2', [mealId, householdId]);
+  if (!cur) throw notFound('Repas introuvable.');
+  throw conflict(cur.status === 'cooked' ? 'Ce repas est déjà marqué comme cuisiné.' : 'Ce repas est déjà marqué comme non cuisiné.');
+}
+
 async function recipeTitle(db: Queryable, householdId: Uuid, recipeId: Uuid | null): Promise<string | null> {
   if (!recipeId) return null;
   const r = await db.maybeOne<{ title: string }>('SELECT title FROM recipes WHERE id = $1 AND household_id = $2', [recipeId, householdId]);
@@ -181,7 +196,14 @@ export async function setMealCooked(db: Db, householdId: Uuid, userId: Uuid | nu
     if (row.status === 'skipped') throw conflict('Ce repas est marqué comme non cuisiné : replanifiez-le avant de le marquer comme cuisiné.');
     if (row.kind === 'out' || row.kind === 'free') throw badRequest('Ce repas n’est pas cuisiné à la maison.');
     if (row.kind === 'recipe' && !row.recipe_id) throw badRequest('Choisissez d’abord une recette pour ce repas.');
-    await db.exec(`UPDATE meals SET status = 'cooked', cooked_at = now(), updated_at = now() WHERE id = $1 AND household_id = $2`, [mealId, householdId]);
+    try {
+      await updatePlannedMeal(db, householdId, mealId, `status = 'cooked', cooked_at = now()`);
+    } catch (err) {
+      // Déjà cuisiné entre-temps (double envoi) : rien à refaire, pas de second événement.
+      const now = await loadMealRow(db, householdId, mealId);
+      if (now.status === 'cooked') return getMealDto(db, householdId, mealId);
+      throw err;
+    }
     const title = (await recipeTitle(db, householdId, row.recipe_id)) ?? row.title_override ?? (row.kind === 'leftovers' ? 'Restes' : 'Repas');
     await logEvent(db, {
       householdId,
@@ -190,7 +212,10 @@ export async function setMealCooked(db: Db, householdId: Uuid, userId: Uuid | nu
       payload: { mealId, recipeId: row.recipe_id, title, date: row.date, slot: row.slot, kind: row.kind },
     });
   } else if (row.status === 'cooked') {
-    await db.exec(`UPDATE meals SET status = 'planned', cooked_at = NULL, updated_at = now() WHERE id = $1 AND household_id = $2`, [mealId, householdId]);
+    await db.exec(`UPDATE meals SET status = 'planned', cooked_at = NULL, updated_at = now() WHERE id = $1 AND household_id = $2 AND status = 'cooked'`, [
+      mealId,
+      householdId,
+    ]);
   }
   return getMealDto(db, householdId, mealId);
 }
@@ -317,22 +342,20 @@ export async function skipMeal(db: Db, householdId: Uuid, userId: Uuid | null, m
     if (target.kind === 'leftovers' || target.kind === 'out') {
       throw conflict(`Le ${mealLabelFr(targetDate, targetSlot)} est déjà prévu (${target.kind === 'out' ? 'repas à l’extérieur' : 'restes'})${NBSP}: choisissez un autre créneau.`);
     }
-    const occupied = target.kind === 'recipe' && target.recipe_id != null;
+    // Créneau occupé : recette, mais aussi repas libre ou plat saisi sans recette (« Raclette chez Mamie ») :
+    // son contenu est décalé au prochain créneau libre au lieu d'être écrasé.
+    const occupied = !isToPlan(target);
     if (occupied && target.locked) throw conflict(`Le repas du ${mealLabelFr(targetDate, targetSlot)} est verrouillé${NBSP}: choisissez un autre créneau.`);
     let free: MealRow | null = null;
     if (occupied) {
       free = await findFreeMealAfter(db, householdId, household, target, [row.id, target.id]);
       if (!free) {
-        const t = (await recipeTitle(db, householdId, target.recipe_id)) ?? 'le plat prévu';
+        const t = (await recipeTitle(db, householdId, target.recipe_id)) ?? target.title_override ?? (target.kind === 'free' ? 'repas libre' : 'le plat prévu');
         throw conflict(`Le ${mealLabelFr(targetDate, targetSlot)} est déjà prévu (${quote(t)}) et aucun créneau libre n’a été trouvé pour le décaler${NBSP}: choisissez un autre créneau.`);
       }
     }
     await db.tx(async (tx) => {
-      await tx.exec(
-        `UPDATE meals SET status = 'skipped', skipped_action = 'postponed', skipped_reason = $3, locked = false, updated_at = now()
-          WHERE id = $1 AND household_id = $2`,
-        [row.id, householdId, reason],
-      );
+      await updatePlannedMeal(tx, householdId, row.id, `status = 'skipped', skipped_action = 'postponed', skipped_reason = $3, locked = false`, [reason]);
       if (occupied && free) {
         await writeContent(tx, householdId, free.id, {
           ...contentOf(target),
@@ -356,11 +379,7 @@ export async function skipMeal(db: Db, householdId: Uuid, userId: Uuid | null, m
   } else {
     const addToPantry = body.addToPantry ?? true;
     await db.tx(async (tx) => {
-      await tx.exec(
-        `UPDATE meals SET status = 'skipped', skipped_action = 'cancelled', skipped_reason = $3, updated_at = now()
-          WHERE id = $1 AND household_id = $2`,
-        [row.id, householdId, reason],
-      );
+      await updatePlannedMeal(tx, householdId, row.id, `status = 'skipped', skipped_action = 'cancelled', skipped_reason = $3`, [reason]);
       await releaseLeftovers(tx, householdId, row.id, title);
       if (addToPantry) pantry = await moveIngredientsToPantry(tx, householdId, row.recipe_id as Uuid, before.servings);
     });

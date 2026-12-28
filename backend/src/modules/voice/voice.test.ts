@@ -326,6 +326,27 @@ describe('Sans Gemini configuré', () => {
     const r: VoiceInterpretation = (await c.post('/api/voice/interpret', { text: 'blablabla', context: { today } })).json();
     expect(r.actions).toEqual([{ type: 'answer', text: r.reply }]);
   });
+
+  // Dernier test de ce contexte : il épuise le quota de la route.
+  it('un seul fichier par requête, 20 requêtes par minute au plus', async () => {
+    const wav = Buffer.alloc(2000, 1);
+    const two = await c.upload('/api/voice/interpret', {
+      files: [
+        { field: 'audio', filename: 'a.wav', mime: 'audio/wav', data: wav },
+        { field: 'audio', filename: 'b.wav', mime: 'audio/wav', data: wav },
+      ],
+    });
+    expect(two.statusCode, two.body).toBe(400);
+    expect(two.json().error.message).toMatch(/Un seul fichier/);
+    const codes: number[] = [];
+    for (let i = 0; i < 25; i++) {
+      codes.push((await c.post('/api/voice/interpret', { text: 'blablabla', context: { today } })).statusCode);
+    }
+    expect(codes.filter((s) => s === 200).length).toBeLessThanOrEqual(20);
+    expect(codes.at(-1)).toBe(429);
+    const limited = await c.post('/api/voice/interpret', { text: 'blablabla', context: { today } });
+    expect(limited.json().error.code).toBe('rate_limited');
+  });
 });
 
 describe('POST /voice/confirm', () => {

@@ -118,8 +118,8 @@ describe('formats', () => {
 
   it('limite de temps : réglage sinon défaut', () => {
     expect(maxMinutesFor('2026-12-29', { weekdayMaxMinutes: 30 })).toBe(30);
-    expect(maxMinutesFor('2026-12-29', {})).toBe(45);
-    expect(maxMinutesFor('2027-01-03', {})).toBe(120);
+    expect(maxMinutesFor('2026-12-29', {})).toBe(30);
+    expect(maxMinutesFor('2027-01-03', {})).toBe(60);
     expect(maxMinutesFor('2027-01-03', {}, false)).toBeNull();
   });
 });

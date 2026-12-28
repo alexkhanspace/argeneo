@@ -29,10 +29,12 @@ function parseContext(raw: unknown): VoiceContext {
 }
 
 export async function voiceRoutes(app: FastifyInstance) {
-  app.post('/voice/interpret', async (req): Promise<VoiceInterpretation> => {
+  // Un appel Gemini par requête (facturé) : limité comme les autres routes IA.
+  app.post('/voice/interpret', { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (req): Promise<VoiceInterpretation> => {
     const auth = { householdId: req.auth.householdId, userId: req.auth.userId };
     if (isMultipart(req)) {
-      const payload = await readMultipart(req);
+      // Un seul fichier (l'enregistrement) : borne la mémoire retenue par requête.
+      const payload = await readMultipart(req, { maxFiles: 1 });
       const audio = audioFile(payload);
       const text = payload.fields.text?.trim() || null;
       if (!audio && !text) throw badRequest('Enregistrement audio (champ « audio ») ou texte attendu.');

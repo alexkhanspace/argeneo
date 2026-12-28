@@ -17,8 +17,9 @@ export { effectiveGramsPerPiece } from './pricing';
  *   getScaledIngredientsBatch(db, householdId, [{ recipeId, servings }])
  *   computeRecipeCosts(db, householdId, [{ id, servings }])   (lot, résumés)
  *
- * Coût d'un ingrédient = part proportionnelle du prix du produit associé (prix de la
- * source préférée du foyer, repli sur l'autre) : costOfQuantity(domain/units.ts).
+ * Coût d'un ingrédient = part proportionnelle du prix payé du produit associé (source
+ * préférée du foyer, repli sur l'autre ; remise immédiate active déduite, comme la liste
+ * de courses) : costOfQuantity(domain/units.ts), via recipes/pricing.ts.
  * Les produits de base (pantryStaple : sel, poivre, huile…) comptent pour leur coût
  * proportionnel quand il est connu, sans peser sur la couverture (calculée sur les
  * ingrédients principaux). Les ingrédients facultatifs sont chiffrés individuellement
@@ -86,7 +87,10 @@ export function linkRequestsFor(rows: IngredientRow[]): LinkRequest[] {
 
 function ingredientCost(row: IngredientRow, qtyBase: number | null, product: ProductSummary | null, notPurchased: boolean): number | null {
   if (notPurchased) return 0;
-  return quantityCost(qtyBase, row.base_unit, row.unit, product, row.grams_per_piece == null ? null : Number(row.grams_per_piece));
+  return quantityCost(qtyBase, row.base_unit, row.unit, product, row.grams_per_piece == null ? null : Number(row.grams_per_piece), {
+    key: row.ingredient_key,
+    unit: row.unit,
+  });
 }
 
 interface BuiltIngredients {
@@ -110,7 +114,7 @@ export function buildIngredients(rows: IngredientRow[], baseServings: number, ta
     const notPurchased = link?.notPurchased ?? false;
     const quantity = r.quantity == null ? null : scaleQuantity(Number(r.quantity), baseServings, targetServings);
     const quantityBase = r.quantity_base == null ? null : scaleQuantity(Number(r.quantity_base), baseServings, targetServings);
-    const gpp = effectiveGramsPerPiece(r.grams_per_piece == null ? null : Number(r.grams_per_piece), product);
+    const gpp = effectiveGramsPerPiece(r.grams_per_piece == null ? null : Number(r.grams_per_piece), product, { key: r.ingredient_key, unit: r.unit });
     const costCents = ingredientCost(r, quantityBase, product, notPurchased);
     const baseCost = sameServings ? costCents : ingredientCost(r, r.quantity_base == null ? null : Number(r.quantity_base), product, notPurchased);
 

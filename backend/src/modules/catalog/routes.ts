@@ -7,7 +7,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { CatalogImportDto, CreateProductRequest, PriceSource, UpdateProductRequest } from '@shared/api-types';
 import { RAYON_CODES } from '../../domain/reference';
-import { badRequest, forbidden, tooLarge } from '../../lib/errors';
+import { badRequest, tooLarge } from '../../lib/errors';
 import { isMultipart } from '../../lib/multipart';
 import { parse, zIdParam, zQueryBool } from '../../lib/validate';
 import { createCatalogImport, importSourceFor, inspectCatalogFile, runCatalogImport } from './import';
@@ -196,15 +196,9 @@ export async function catalogRoutes(app: FastifyInstance) {
   app.patch('/catalog/products/:id', async (req) => {
     const { id } = parse(zProductId, req.params);
     const body = parse(UpdateProductSchema, req.body ?? {}) as UpdateProductRequest;
-    if (!req.auth.isAdmin) {
-      // Les produits Leclerc sont partagés par tous les foyers : seuls les produits perso du foyer
-      // se corrigent librement ; la contenance ou le rayon d'un produit Leclerc, par l'administrateur.
-      const row = await app.db.maybeOne<{ household_id: string | null }>('SELECT household_id FROM products WHERE id = $1', [id]);
-      if (row && row.household_id === null) {
-        throw forbidden('Ce produit Leclerc est partagé par tous les foyers : seul l’administrateur de Kourses peut corriger sa contenance ou son rayon.');
-      }
-    }
-    return updateProduct(app.db, req.auth.householdId, id, body);
+    // Produit Leclerc (partagé par tous les foyers) : correction réservée à l'administrateur (403 sinon),
+    // contrôlé dans updateProduct ; les produits perso du foyer se corrigent librement.
+    return updateProduct(app.db, req.auth.householdId, id, body, { isAdmin: req.auth.isAdmin === true });
   });
 
   app.delete('/catalog/products/:id', async (req, reply) => {

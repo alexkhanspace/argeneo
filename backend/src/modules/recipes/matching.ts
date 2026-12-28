@@ -129,8 +129,8 @@ function variantPenalty(key: string | undefined, label: string): number {
 }
 
 /** Le produit permet-il de chiffrer une quantité exprimée dans `baseUnit` ? */
-export function isCostable(p: ProductSummary, req: Omit<LinkRequest, 'key'> = {}): boolean {
-  return pricePerThousand(p, req.baseUnit ?? null, req.unit ?? null, req.gramsPerPiece ?? null) != null;
+export function isCostable(p: ProductSummary, req: Partial<LinkRequest> = {}): boolean {
+  return pricePerThousand(p, req.baseUnit ?? null, req.unit ?? null, req.gramsPerPiece ?? null, req.key) != null;
 }
 
 /**
@@ -149,7 +149,7 @@ export function pickCandidate(cands: ProductCandidate[], req: Partial<LinkReques
     .sort((a, b) => b.s - a.s);
   if (!scored.length) return null;
   const best = scored[0].s;
-  const price = (p: ProductSummary) => pricePerThousand(p, req.baseUnit ?? null, req.unit ?? null, req.gramsPerPiece ?? null);
+  const price = (p: ProductSummary) => pricePerThousand(p, req.baseUnit ?? null, req.unit ?? null, req.gramsPerPiece ?? null, req.key);
   const priced = scored
     .filter((x) => x.s >= best - PRICE_WINDOW)
     .map((x) => ({ ...x, ppk: price(x.c.product) }))

@@ -19,7 +19,7 @@ import { PersonAvatar } from '@/components/persons/PersonAvatar';
 import { Button, Chip, Field, IconButton, Input, NumberStepper, SegmentedControl, Select, Textarea } from '@/components/ui';
 import { cn } from '@/lib/cn';
 import { addDays, formatEuros, formatWeekRange, isIsoDate, mondayOf } from '@/lib/format';
-import { LOCATION_LABELS, MEMORY_CATEGORY_LABELS, RATING_OPTIONS, SLOT_OPTIONS, SWAP_MODE_LABELS, mealRefFromDto, momentFr } from './model';
+import { LOCATION_LABELS, MEMORY_CATEGORY_LABELS, RATING_OPTIONS, SLOT_OPTIONS, SWAP_MODE_LABELS, mealRefFromDto, momentFr, type VoiceActionUpdate } from './model';
 
 /**
  * Éditeurs des cartes d'action vocale : chaque champ compris par l'assistant est modifiable
@@ -28,7 +28,8 @@ import { LOCATION_LABELS, MEMORY_CATEGORY_LABELS, RATING_OPTIONS, SLOT_OPTIONS, 
 
 export interface ActionEditorProps {
   action: VoiceAction;
-  onChange: (action: VoiceAction) => void;
+  /** Nouvelle action, ou fonction appliquée à l'action courante (synchronisations automatiques). */
+  onChange: (update: VoiceActionUpdate) => void;
   persons: PersonDto[];
   today: IsoDate;
 }
@@ -95,9 +96,13 @@ function findMeal(days: { date: IsoDate; meals: Parameters<typeof mealRefFromDto
   return meal ? mealRefFromDto(meal) : null;
 }
 
-/** Garde mealId/meal en phase avec la date et le créneau choisis (planning de la semaine). */
-function useMealSync(date: IsoDate, slot: MealSlot, currentId: string | null | undefined, apply: (meal: VoiceMealRef | null) => void) {
-  const week = useVoiceWeek(isIsoDate(date) ? mondayOf(date) : null);
+/**
+ * Garde mealId/meal en phase avec la date et le créneau choisis (planning de la semaine).
+ * `apply` doit modifier l'action COURANTE (mise à jour fonction) : plusieurs synchronisations
+ * peuvent se déclencher dans le même rendu (repas visé et créneau cible d'un report).
+ */
+function useMealSync(date: IsoDate, slot: MealSlot, currentId: string | null | undefined, apply: (meal: VoiceMealRef | null) => void, enabled = true) {
+  const week = useVoiceWeek(enabled && isIsoDate(date) ? mondayOf(date) : null);
   const meal = week.data ? findMeal(week.data.days, date, slot) : undefined;
   const nextId = meal === undefined ? undefined : (meal?.id ?? null);
   useEffect(() => {
@@ -109,45 +114,64 @@ function useMealSync(date: IsoDate, slot: MealSlot, currentId: string | null | u
   return { loading: week.isLoading, meal: meal ?? null, error: week.isError };
 }
 
-function MealFound({ date, slot, meal, loading, today, label = 'Repas visé' }: { date: IsoDate; slot: MealSlot; meal: VoiceMealRef | null; loading: boolean; today: IsoDate; label?: string }) {
+function MealFound({ date, slot, meal, loading, error, today, label = 'Repas visé' }: { date: IsoDate; slot: MealSlot; meal: VoiceMealRef | null; loading: boolean; error?: boolean; today: IsoDate; label?: string }) {
   return (
     <p className={cn('rounded-2xl px-3.5 py-2.5 text-sm', meal ? 'bg-basil-soft text-basil-ink' : 'bg-saffron-soft text-saffron-ink')} aria-live="polite">
       <span className="font-semibold">{label}{'\u00A0'}: </span>
-      {loading ? 'recherche…' : meal ? `${meal.title} (${momentFr(date, slot, today)})` : `aucun repas prévu ${momentFr(date, slot, today)}`}
+      {loading
+        ? 'recherche…'
+        : meal
+          ? `${meal.title} (${momentFr(date, slot, today)})`
+          : error
+            ? `impossible de lire le planning (${momentFr(date, slot, today)}) : vérifiez la connexion`
+            : `aucun repas prévu ${momentFr(date, slot, today)}`}
     </p>
   );
 }
 
 type MealAction = Extract<VoiceAction, { type: 'mark_cooked' | 'swap_meal' | 'feedback' | 'skip_meal' }>;
 
-function MealMomentFields<A extends MealAction>({ action, onChange, today, label }: { action: A; onChange: (a: A) => void; today: IsoDate; label?: string }) {
+function isMealAction(a: VoiceAction): a is MealAction {
+  return a.type === 'mark_cooked' || a.type === 'swap_meal' || a.type === 'feedback' || a.type === 'skip_meal';
+}
+
+function MealMomentFields({ action, onChange, today, label }: { action: MealAction; onChange: (u: VoiceActionUpdate) => void; today: IsoDate; label?: string }) {
   const id = useId();
-  const sync = useMealSync(action.date, action.slot, action.mealId, (meal) => onChange({ ...action, mealId: meal?.id ?? null, meal }));
+  const sync = useMealSync(action.date, action.slot, action.mealId, (meal) => onChange((cur) => (isMealAction(cur) ? { ...cur, mealId: meal?.id ?? null, meal } : cur)));
+  // Autre jour ou autre créneau : le repas visé n'est plus le même. Il est oublié tout de suite
+  // (carte non exécutable) jusqu'à ce que le planning de ce moment soit lu.
+  const moveTo = (patch: { date: IsoDate } | { slot: MealSlot }) =>
+    onChange((cur) => (isMealAction(cur) ? { ...cur, ...patch, mealId: null, meal: null, ...(cur.type === 'skip_meal' ? { targetMeal: null } : {}) } : cur));
   return (
     <div className="flex flex-col gap-3">
       <Grid>
         <Field label="Jour" htmlFor={`${id}-d`}>
-          <DateInput id={`${id}-d`} value={action.date} onChange={(date) => onChange({ ...action, date })} />
+          <DateInput id={`${id}-d`} value={action.date} onChange={(date) => moveTo({ date })} />
         </Field>
         <Field label="Repas" htmlFor={`${id}-s`}>
-          <SlotSelect id={`${id}-s`} value={action.slot} onChange={(slot) => onChange({ ...action, slot })} />
+          <SlotSelect id={`${id}-s`} value={action.slot} onChange={(slot) => moveTo({ slot })} />
         </Field>
       </Grid>
-      <MealFound date={action.date} slot={action.slot} meal={sync.meal ?? action.meal ?? null} loading={sync.loading} today={today} label={label} />
+      <MealFound date={action.date} slot={action.slot} meal={sync.meal ?? action.meal ?? null} loading={sync.loading} error={sync.error} today={today} label={label} />
     </div>
   );
 }
 
-function MealMomentEditor({ action, onChange, today }: { action: Extract<VoiceAction, { type: 'mark_cooked' }>; onChange: (a: VoiceAction) => void; today: IsoDate }) {
+function MealMomentEditor({ action, onChange, today }: { action: Extract<VoiceAction, { type: 'mark_cooked' }>; onChange: (u: VoiceActionUpdate) => void; today: IsoDate }) {
   return <MealMomentFields action={action} onChange={onChange} today={today} />;
 }
 
-function SkipEditor({ action, onChange, today }: { action: Extract<VoiceAction, { type: 'skip_meal' }>; onChange: (a: VoiceAction) => void; today: IsoDate }) {
+function SkipEditor({ action, onChange, today }: { action: Extract<VoiceAction, { type: 'skip_meal' }>; onChange: (u: VoiceActionUpdate) => void; today: IsoDate }) {
   const id = useId();
   const targetDate = action.targetDate ?? addDays(action.date, 1);
   const targetSlot = action.targetSlot ?? action.slot;
-  const target = useMealSync(targetDate, targetSlot, action.targetMeal?.id ?? null, (meal) =>
-    onChange({ ...action, targetMeal: meal && meal.id !== action.mealId ? meal : null }),
+  // Créneau cible d'un report uniquement (une annulation n'en a pas).
+  const target = useMealSync(
+    targetDate,
+    targetSlot,
+    action.targetMeal?.id ?? null,
+    (meal) => onChange((cur) => (cur.type === 'skip_meal' ? { ...cur, targetMeal: meal && meal.id !== cur.mealId ? meal : null } : cur)),
+    action.action === 'postpone',
   );
   return (
     <div className="flex flex-col gap-4">
@@ -190,7 +214,7 @@ function SkipEditor({ action, onChange, today }: { action: Extract<VoiceAction, 
   );
 }
 
-function SwapEditor({ action, onChange, today }: { action: Extract<VoiceAction, { type: 'swap_meal' }>; onChange: (a: VoiceAction) => void; today: IsoDate }) {
+function SwapEditor({ action, onChange, today }: { action: Extract<VoiceAction, { type: 'swap_meal' }>; onChange: (u: VoiceActionUpdate) => void; today: IsoDate }) {
   const id = useId();
   return (
     <div className="flex flex-col gap-4">
@@ -212,7 +236,7 @@ function SwapEditor({ action, onChange, today }: { action: Extract<VoiceAction, 
   );
 }
 
-function FeedbackEditor({ action, onChange, today }: { action: Extract<VoiceAction, { type: 'feedback' }>; onChange: (a: VoiceAction) => void; today: IsoDate }) {
+function FeedbackEditor({ action, onChange, today }: { action: Extract<VoiceAction, { type: 'feedback' }>; onChange: (u: VoiceActionUpdate) => void; today: IsoDate }) {
   const id = useId();
   return (
     <div className="flex flex-col gap-4">

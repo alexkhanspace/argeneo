@@ -27,6 +27,7 @@ readonly HEALTH_URL="http://127.0.0.1:8081/api/health"
 readonly NODE_BIN="/usr/local/bin/kourses-node"  # lien posé par provision.sh
 HEALTH_TRIES="${KOURSES_HEALTH_TRIES:-45}"
 AUTO_ROLLBACK="${KOURSES_ROLLBACK:-1}"
+RESTART_TS=""   # heure du dernier redémarrage du service (journal affiché en cas d'échec)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
 
@@ -73,14 +74,40 @@ wait_healthy() {
   return 1
 }
 
+# Cette sortie est recopiée dans les journaux GitHub Actions, PUBLICS (dépôt public) :
+# on n'y montre que les messages émis depuis le dernier redémarrage, sans les lignes
+# de requêtes et en masquant ce qui identifie les membres ou donne accès à des
+# données (IP, URL de médias servis sans authentification, codes d'invitation).
+# Le journal complet est copié dans un fichier root 0600 sur le serveur.
+redact_journal() {
+  { grep -v -e '"incoming request"' -e '"request completed"' || true; } \
+    | sed -E -e 's/"req":\{[^}]*\}/"req":"[masqué]"/g' \
+             -e 's/"(remoteAddress|ip|ips|x-forwarded-for|x-real-ip)":("[^"]*"|\[[^]]*\])/"\1":"[masqué]"/g' \
+             -e 's#/api/(media|auth/invitation)/[^"[:space:]]*#/api/\1/[masqué]#g'
+}
+
 show_logs() {
+  # Ne doit jamais échouer (set -e) : le retour automatique à la release précédente suit.
+  local full since=()
+  if [[ -n "${RESTART_TS}" ]]; then since=(--since "${RESTART_TS}"); fi
+  full="/var/log/kourses-deploy-$(date +%Y%m%d-%H%M%S).log"
+  if ( umask 077 && : > "${full}" ) 2>/dev/null; then
+    { systemctl --no-pager --full status "${SERVICE}" 2>&1 || true
+      journalctl -u "${SERVICE}" -n 300 --no-pager -o short-iso 2>&1 || true; } >> "${full}" 2>/dev/null || true
+  else
+    full=""
+  fi
   printf '\n----- systemctl status %s -----\n' "${SERVICE}" >&2
-  systemctl --no-pager --full status "${SERVICE}" 2>&1 | head -n 15 >&2 || true
-  printf '\n----- journalctl -u %s (dernières lignes) -----\n' "${SERVICE}" >&2
-  journalctl -u "${SERVICE}" -n 80 --no-pager -o short-iso >&2 || true
+  systemctl --no-pager --full --lines=0 status "${SERVICE}" 2>&1 | head -n 15 >&2 || true
+  printf '\n----- journalctl -u %s (depuis le redémarrage, requêtes masquées) -----\n' "${SERVICE}" >&2
+  journalctl -u "${SERVICE}" "${since[@]}" --no-pager -o short-iso 2>&1 | redact_journal | tail -n 80 >&2 || true
+  if [[ -n "${full}" ]]; then
+    printf '\nJournal complet (sur le serveur, lisible par root seulement) : %s\n' "${full}" >&2
+  fi
 }
 
 restart_backend() {
+  RESTART_TS="$(date '+%Y-%m-%d %H:%M:%S')"
   systemctl reset-failed "${SERVICE}" 2>/dev/null || true
   systemctl enable --quiet "${SERVICE}"
   systemctl restart "${SERVICE}"

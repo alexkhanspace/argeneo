@@ -106,6 +106,45 @@ export function cellText(v: unknown): string {
   return String(v);
 }
 
+/**
+ * Flux d'une feuille qu'exceljs a recopiée, décompressée, dans un fichier temporaire (tmp-<pid>-*, via le
+ * module « tmp ») : c'est le cas quand la feuille précède xl/sharedStrings.xml dans le zip (ordre d'Excel).
+ */
+function deferredSheetStream(sheet: unknown): fs.ReadStream | null {
+  const it = (sheet as { iterator?: unknown } | null)?.iterator;
+  return it instanceof fs.ReadStream && typeof it.path === 'string' ? it : null;
+}
+
+/**
+ * Fin de lecture (complète, interrompue après l'en-tête ou en erreur). exceljs ne ferme et ne supprime la
+ * copie temporaire d'une feuille (tempFileCleanupCallback) que lorsqu'on reprend son générateur après
+ * cette feuille : sans cela, chaque import laissait la feuille décompressée sur le disque (descripteur
+ * ouvert compris) jusqu'à l'arrêt du service. Pour les feuilles différées, le zip est déjà entièrement
+ * lu : reprendre le générateur jusqu'au bout ne fait que libérer les copies, sans lire les autres feuilles.
+ */
+async function releaseXlsx(sheets: AsyncIterator<unknown>, current: unknown): Promise<void> {
+  const stream = deferredSheetStream(current);
+  if (!stream) {
+    await sheets.return?.(undefined)?.catch(() => undefined);
+    return;
+  }
+  const copies = [String(stream.path)];
+  try {
+    stream.destroy();
+    for (let next = await sheets.next(); !next.done; next = await sheets.next()) {
+      const other = deferredSheetStream(next.value);
+      if (other) {
+        other.destroy();
+        copies.push(String(other.path));
+      }
+    }
+  } catch {
+    // Nettoyage au mieux : la lecture elle-même est terminée.
+  }
+  // exceljs ferme puis supprime ses copies de façon asynchrone : supprimer tout de suite (au besoin à sa place).
+  await Promise.all(copies.map((p) => fs.promises.rm(p, { force: true }).catch(() => undefined)));
+}
+
 async function* readXlsx(filePath: string): AsyncGenerator<string[]> {
   const ExcelJS = await loadExcelJs();
   let reader: InstanceType<ExcelJsModule['stream']['xlsx']['WorkbookReader']>;
@@ -120,22 +159,26 @@ async function* readXlsx(filePath: string): AsyncGenerator<string[]> {
   } catch (err) {
     throw new HttpError(400, 'validation', `Fichier Excel illisible : ${(err as Error).message}`);
   }
+  const sheets = (reader as unknown as AsyncIterable<AsyncIterable<unknown>>)[Symbol.asyncIterator]();
+  let sheet: AsyncIterable<unknown> | null = null;
   try {
-    for await (const sheet of reader) {
-      // Première feuille uniquement.
-      for await (const row of sheet) {
-        const values = (row as unknown as { values: unknown[] }).values;
-        if (!Array.isArray(values) || values.length < 2) continue;
-        const out = new Array<string>(values.length - 1);
-        for (let i = 1; i < values.length; i++) out[i - 1] = cellText(values[i]);
-        if (out.every((c) => c.trim() === '')) continue;
-        yield out;
-      }
-      return;
+    // Première feuille uniquement.
+    const first = await sheets.next();
+    if (first.done) return;
+    sheet = first.value;
+    for await (const row of sheet) {
+      const values = (row as { values: unknown[] }).values;
+      if (!Array.isArray(values) || values.length < 2) continue;
+      const out = new Array<string>(values.length - 1);
+      for (let i = 1; i < values.length; i++) out[i - 1] = cellText(values[i]);
+      if (out.every((c) => c.trim() === '')) continue;
+      yield out;
     }
   } catch (err) {
     if (err instanceof HttpError) throw err;
     throw new HttpError(400, 'validation', `Fichier Excel illisible : ${(err as Error).message}`);
+  } finally {
+    await releaseXlsx(sheets, sheet);
   }
 }
 

@@ -135,7 +135,7 @@ et propose le mode manuel).
 | GET | `/api/catalog/promos` | query `PromoListQuery` (`food`, `rayon`, `page`, `pageSize` ≤ 100) → `Paged<ProductSummary>` (promotions actives : alimentaire d'abord, remise décroissante, mises en avant à la fin) |
 | POST | `/api/catalog/products` | `CreateProductRequest` → `ProductDetail` (`201`, produit personnel du foyer) |
 | GET | `/api/catalog/products/:id` | → `ProductDetail` (offres drive/magasin, 100 derniers prix) |
-| PATCH | `/api/catalog/products/:id` | `UpdateProductRequest` → `ProductDetail` (`label`/`priceCents` : produits personnels uniquement, sinon `403`) |
+| PATCH | `/api/catalog/products/:id` | `UpdateProductRequest` → `ProductDetail` (`label`/`priceCents` : produits personnels uniquement, sinon `403` ; produit Leclerc, partagé par tous les foyers : contenance, rayon et `isFood` corrigés par l'**admin** uniquement, sinon `403`) |
 | DELETE | `/api/catalog/products/:id` | → `204` (produits personnels uniquement, sinon `403`) |
 | POST | `/api/catalog/products/:id/enrich` | → `ProductDetail` (Open Food Facts par EAN). `400` EAN interne « 2… » ou produit perso, `502` `off_unavailable` |
 | POST | `/api/catalog/fresh-pack` | → `FreshPackResponse` (≈ 60 produits frais courants à prix indicatifs ; idempotent) |
@@ -794,15 +794,17 @@ Clés reconnues (toutes facultatives ; un id suffit souvent, le reste est retrou
 ### Statistiques (`GET /api/stats`)
 
 Période : les `weeks` dernières semaines (lundi → dimanche, semaine en cours comprise), sans remonter avant la
-première activité du foyer (création, semaine, repas ou dépense) ; `period` la précise.
+première activité du foyer (création, premier repas renseigné ou dépense ; afficher une semaine, qui crée ses
+créneaux vides, ne compte pas) ; `period` la précise.
 
 - `weeks[]` (chronologique, chaque semaine de la période même vide) :
   - `budgetCents` : budget de la semaine de menu, à défaut budget hebdomadaire du foyer ;
   - `estimatedCents` : Σ `meals.estimated_cost_cents` de la semaine, **hors repas reportés** (comptés à leur nouvelle
     date), `null` si aucun coût connu (somme nulle : prix du catalogue absents) ;
   - `actualCents` : Σ des dépenses rattachées à la semaine de menu (`week_id`), sinon à la semaine du ticket ; `null` si aucune ;
-  - `mealsPlanned` / `mealsCooked` / `mealsSkipped` : repas `recipe` ou `leftovers` (hors repas à l'extérieur et libres),
-    tous statuts / cuisinés / non cuisinés.
+  - `mealsPlanned` / `mealsCooked` / `mealsSkipped` : repas `recipe` ou `leftovers` (hors repas à l'extérieur et libres,
+    hors créneaux « à planifier » restés vides), tous statuts / cuisinés / non cuisinés. Même règle pour
+    `skipRateByWeekday`.
 - `totals` : sommes de la période (`null` si aucune valeur) et `avgWeeklyActualCents` (moyenne des semaines avec dépenses).
 - `topRecipes` : 5 recettes les plus cuisinées sur la période (`count`), `RecipeSummary` complet (archivées comprises).
 - `avgCostPerMealCents` / `avgCostPerPortionCents` : repas `recipe`/`leftovers` non annulés ayant un coût estimé
@@ -854,6 +856,7 @@ Les actions vocales sont **exécutées par le front** en appelant les endpoints 
 - `POST /api/voice/interpret`
   - JSON : `text` 1–2000 caractères (obligatoire), `context` facultatif. Multipart : champ `audio`
     (WAV 16 kHz mono, voir plus bas) ou `text`, et `context` = chaîne JSON (`400` si elle n'est pas du JSON).
+    Un seul fichier par requête (`400` sinon). Limite : 20 requêtes/min (`429 rate_limited` au-delà).
     Un contexte mal formé n'est jamais bloquant : les champs invalides sont ignorés.
   - `context.today` (date du client) n'est retenu que s'il est à ± 1 jour de la date de Paris du serveur ;
     il sert à résoudre « demain », « jeudi », « le 5 » et est renvoyé dans `today`.

@@ -77,14 +77,23 @@ function MealSheetBody({ meal, persons, onClose, onMove, onSkip }: MealSheetProp
   const pickRecipe = (r: RecipeSummary) =>
     update.mutate(
       { id: meal.id, patch: { kind: 'recipe', recipeId: r.id, titleOverride: null }, optimistic: { recipe: r, title: r.title, kind: 'recipe', status: 'planned' } },
-      { onSuccess: () => toast.success(`« ${r.title} » est au menu.`), onError: (err) => toast.error(errorMessage(err)) },
+      {
+        onSuccess: (saved) =>
+          saved.status === 'skipped' ? toast.error('Ce repas reste marqué comme non cuisiné : choisissez un autre plat.') : toast.success(`« ${r.title} » est au menu.`),
+        onError: (err) => toast.error(errorMessage(err)),
+      },
     );
 
   const replan = () =>
     meal.recipe &&
     update.mutate(
       { id: meal.id, patch: { recipeId: meal.recipe.id }, optimistic: { status: 'planned', skippedAction: null, skippedReason: null } },
-      { onSuccess: () => toast.success('Repas replanifié.'), onError: (err) => toast.error(errorMessage(err)) },
+      {
+        // Le serveur ne rouvre un repas « non cuisiné » que si son contenu change : on se fie au statut
+        // renvoyé, pas à la mise à jour optimiste, pour annoncer le résultat.
+        onSuccess: (saved) => (saved.status === 'skipped' ? toast.error('Le repas n’a pas pu être replanifié : il reste marqué comme non cuisiné.') : toast.success('Repas replanifié.')),
+        onError: (err) => toast.error(errorMessage(err)),
+      },
     );
 
   const pickerFilter = { forPersonIds: meal.presentPersonIds };
@@ -231,6 +240,12 @@ function MealSheetBody({ meal, persons, onClose, onMove, onSkip }: MealSheetProp
         {meal.status === 'skipped' && meal.skippedAction !== 'postponed' && meal.recipe && (
           <Button variant="outline" leftIcon={<RefreshCw />} onClick={replan} loading={update.isPending} className="col-span-2">
             Replanifier ce repas
+          </Button>
+        )}
+        {/* Créneau laissé par un report (aujourd'hui ou plus tard) : on peut y mettre un autre plat. */}
+        {meal.status === 'skipped' && meal.skippedAction === 'postponed' && meal.date >= today && (
+          <Button variant="outline" leftIcon={<Search />} onClick={() => setPicker(true)} loading={update.isPending} className="col-span-2">
+            Choisir un autre plat
           </Button>
         )}
         {planned && !toPlan && (

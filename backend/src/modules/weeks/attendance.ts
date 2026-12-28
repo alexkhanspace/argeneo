@@ -35,9 +35,12 @@ export interface AbsenceSpan {
   slots: MealSlot[];
 }
 
-/** Valeurs par défaut du planificateur quand le foyer n'a pas fixé de limite (minutes). */
-export const DEFAULT_WEEKDAY_MAX_MINUTES = 45;
-export const DEFAULT_WEEKEND_MAX_MINUTES = 120;
+/**
+ * Valeurs par défaut du planificateur quand le foyer n'a pas fixé de limite (minutes) : celles
+ * qu'affichent les Réglages et que propose l'accueil (SETTINGS_DEFAULTS du front).
+ */
+export const DEFAULT_WEEKDAY_MAX_MINUTES = 30;
+export const DEFAULT_WEEKEND_MAX_MINUTES = 60;
 
 /** Une absence couvre ce repas : date ∈ [début, fin] et créneau ∈ créneaux de l'absence. */
 export function absenceCovers(a: AbsenceSpan, date: IsoDate, slot: MealSlot): boolean {

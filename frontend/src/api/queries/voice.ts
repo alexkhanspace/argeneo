@@ -67,9 +67,16 @@ export function invalidateAfterVoiceAction(qc: QueryClient, type: VoiceActionTyp
   };
   switch (type) {
     case 'add_shopping_items':
-    case 'report_missing':
       inv(qk.shopping());
       inv(qk.history());
+      break;
+    case 'report_missing':
+      // Le serveur passe aussi les articles correspondants du placard à « utilisé » (comme useReportMissing).
+      inv(qk.shopping());
+      inv(qk.history());
+      inv(qk.pantry());
+      inv([STATS_PREFIX]);
+      inv([WEEK_PREFIX]);
       break;
     case 'set_absence':
       inv(qk.absences());

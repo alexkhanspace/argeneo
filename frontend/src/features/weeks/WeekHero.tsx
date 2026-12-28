@@ -85,7 +85,9 @@ export function WeekHero({ week, advice, past, onGenerate, onEditBudget, onAbsen
                 <span className="hidden sm:inline">Liste de courses</span>
               </LinkButton>
               <Button variant="outline" leftIcon={<UserMinus />} onClick={onAbsences} aria-label={absences ? `Absences (${absences})` : 'Absences'}>
-                Absences
+                {/* Libellé court sur mobile (colonne étroite à côté de « Courses ») : « Absences » y était tronqué. */}
+                <span className="sm:hidden">Absents</span>
+                <span className="hidden sm:inline">Absences</span>
                 {absences > 0 && (
                   <span className="tabular absolute -top-1.5 -right-1 inline-flex min-w-5 items-center justify-center rounded-full bg-tomato-strong px-1.5 text-[11px] leading-5 font-bold text-white ring-2 ring-surface" aria-hidden="true">
                     {absences}

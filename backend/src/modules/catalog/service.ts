@@ -692,12 +692,27 @@ function checkPack(qty: number | null | undefined, unit: BaseUnit | null | undef
   if (qty != null && !unit) throw badRequest('Précisez l’unité de la contenance (g, ml ou pièce).');
 }
 
-/** Correction d'un produit : contenance (pack_source « manual »), rayon, prix et libellé d'un produit perso. */
-export async function updateProduct(db: Queryable, householdId: Uuid, id: number, body: UpdateProductRequest): Promise<ProductDetail> {
+/**
+ * Correction d'un produit : contenance (pack_source « manual »), rayon, prix et libellé d'un produit perso.
+ * Un produit Leclerc (household_id NULL) est partagé par tous les foyers et sa correction survit aux
+ * réimports : seul l'administrateur de Kourses peut corriger sa contenance, son rayon ou « alimentaire ».
+ */
+export async function updateProduct(
+  db: Queryable,
+  householdId: Uuid,
+  id: number,
+  body: UpdateProductRequest,
+  actor: { isAdmin: boolean },
+): Promise<ProductDetail> {
   const p = await getVisibleProduct(db, householdId, id);
   const custom = p.household_id != null;
   if (!custom && (body.priceCents !== undefined || body.label !== undefined)) {
     throw forbidden('Le prix et le libellé d’un produit du catalogue Leclerc viennent de l’import et ne se modifient pas.');
+  }
+  if (!custom && !actor.isAdmin) {
+    throw forbidden(
+      'Ce produit Leclerc est partagé par tous les foyers : seul l’administrateur de Kourses peut corriger sa contenance ou son rayon.',
+    );
   }
   // Colonne -> valeur (une colonne n'est affectée qu'une fois, la dernière valeur l'emporte).
   const values = new Map<string, unknown>();

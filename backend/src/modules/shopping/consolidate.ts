@@ -3,7 +3,7 @@ import { RAYON_BY_CODE, UNITS } from '../../domain/reference';
 import { rayonFromLabel } from '../../domain/rayons';
 import { convertBase, formatBaseQuantity, packagesFor, round, type PackInfo } from '../../domain/units';
 import { agreeName, formatQuantityFr, gramsPerPieceFor, tidyName, unitLabel } from '../recipes/ingredients';
-import { effectiveGramsPerPiece, effectivePack } from '../recipes/pricing';
+import { effectiveGramsPerPiece, effectivePack, herbFromGrams, herbGrams, herbPieceGrams, isFreshHerbKey } from '../recipes/pricing';
 
 /**
  * Consolidation de la liste de courses depuis le menu — fonctions PURES (testées dans
@@ -78,6 +78,12 @@ export interface LineDraft {
   gramsPerPiece: number | null;
   /** Quantité déduite grâce au placard (même unité que neededQty). */
   pantryQty: number | null;
+  /**
+   * Herbe fraîche (clé d'ingrédient) : besoin en grammes (brins, feuilles, cuillères converties),
+   * une pièce du produit est un bouquet ou un pot (`gramsPerPiece`), besoin affiché dans l'unité
+   * de la recette.
+   */
+  herbKey?: string | null;
 }
 
 export interface ConsolidatedLine extends LineDraft {
@@ -105,11 +111,23 @@ export interface PantryCoverage {
   fully: boolean;
 }
 
+/** Ce qui est pris sur un article du placard pour une ligne (consommé à la fin des courses). */
+export interface PantryUse {
+  pantryItemId: Uuid;
+  /** Quantité prise (unité de base de l'article) ; null = tout l'article (quantité inconnue). */
+  takenBase: number | null;
+  /** Repas et ingrédient couverts (ne pas les remettre sur une liste suivante de la semaine). */
+  mealIds: Uuid[];
+  ingredientKeys: string[];
+  productId: number | null;
+}
+
 export interface ConsolidateResult {
   lines: ConsolidatedLine[];
   skippedStaples: string[];
   skippedOptional: string[];
   pantry: PantryCoverage[];
+  pantryUse: PantryUse[];
 }
 
 // =============================================================================
@@ -152,18 +170,25 @@ export function formatNeed(
   baseUnit: BaseUnit,
   displayUnit: UnitCode | null,
   name: string,
-  display: { base?: BaseUnit | null; gramsPerPiece?: number | null } = {},
+  display: { base?: BaseUnit | null; gramsPerPiece?: number | null; herbKey?: string | null } = {},
 ): string {
   let unit = baseUnit;
   let value = qty;
-  if (display.base && display.base !== baseUnit) {
+  const ref = displayUnit ? UNIT_REF.get(displayUnit) : undefined;
+  if (display.herbKey && baseUnit === 'g' && displayUnit && ref?.base && ref.toBase && !METRIC_UNITS.has(displayUnit)) {
+    // Herbe fraîche comptée en grammes : retour à l'unité de la recette (3 c. à soupe, 6 feuilles).
+    const converted = herbFromGrams(qty, ref.base, displayUnit, display.herbKey);
+    if (converted != null) {
+      unit = ref.base;
+      value = converted;
+    }
+  } else if (display.base && display.base !== baseUnit) {
     const converted = convertBase(qty, baseUnit, display.base, display.gramsPerPiece ?? null);
     if (converted != null) {
       unit = display.base;
       value = converted;
     }
   }
-  const ref = displayUnit ? UNIT_REF.get(displayUnit) : undefined;
   if (displayUnit && ref && ref.base === unit && ref.toBase && !METRIC_UNITS.has(displayUnit) && displayUnit !== 'piece') {
     let q = value / ref.toBase;
     if (unit === 'piece') q = roundCount(q);
@@ -187,10 +212,10 @@ function leadingNumber(text: string): number {
 
 /** « 750 g nécessaires (250 g au placard) ». */
 export function buildNeedText(
-  d: Pick<LineDraft, 'neededQty' | 'baseUnit' | 'displayUnit' | 'pantryQty' | 'label'> & Partial<Pick<LineDraft, 'displayBase' | 'gramsPerPiece'>>,
+  d: Pick<LineDraft, 'neededQty' | 'baseUnit' | 'displayUnit' | 'pantryQty' | 'label'> & Partial<Pick<LineDraft, 'displayBase' | 'gramsPerPiece' | 'herbKey'>>,
 ): string | null {
   if (d.neededQty == null || !d.baseUnit) return null;
-  const display = { base: d.displayBase ?? null, gramsPerPiece: d.gramsPerPiece ?? null };
+  const display = { base: d.displayBase ?? null, gramsPerPiece: d.gramsPerPiece ?? null, herbKey: d.herbKey ?? null };
   const need = formatNeed(d.neededQty, d.baseUnit, d.displayUnit, d.label, display);
   const plural = leadingNumber(need) >= 2;
   let text = `${need} ${plural ? 'nécessaires' : 'nécessaire'}`;
@@ -267,6 +292,8 @@ interface Bucket {
   gpp: number | null;
   mealIds: Uuid[];
   order: number;
+  /** Herbe fraîche : quantités en grammes (clé de l'ingrédient). */
+  herb?: string;
 }
 
 interface Group {
@@ -293,10 +320,18 @@ function pushMeal(b: Bucket, mealId: Uuid) {
   if (!b.mealIds.includes(mealId)) b.mealIds.push(mealId);
 }
 
-/** Pièce ↔ gramme : valeur de l'ingrédient, sinon estimation par clé, sinon taille d'un élément du produit. */
+/**
+ * Pièce ↔ gramme : valeur de l'ingrédient, sinon estimation par clé (qui cède la place à la
+ * taille réelle d'un élément du lot, voir effectiveGramsPerPiece), sinon taille d'un élément du produit.
+ */
 function gramsPerPieceOf(i: IngredientDto, product: ProductSummary | null): number | null {
   const stored = i.gramsPerPiece != null && i.gramsPerPiece > 0 ? i.gramsPerPiece : gramsPerPieceFor(i.ingredientKey);
-  return effectiveGramsPerPiece(stored, product);
+  return effectiveGramsPerPiece(stored, product, { key: i.ingredientKey, unit: i.unit });
+}
+
+/** Article du placard (quantité en unité de base) -> grammes d'herbe fraîche (pièce = brin). */
+function pantryHerbGrams(qty: number, unit: BaseUnit, key: string): number {
+  return herbGrams(qty, unit, null, key);
 }
 
 function rayonOf(g: Group, label: string): { rayon: RayonCode; isFood: boolean } {
@@ -343,9 +378,15 @@ export function consolidateShopping(meals: readonly ConsolidateMeal[], opts: Con
       bump(g.keys, key, order);
       if (ing.rayonHint) g.rayonHints.push(ing.rayonHint);
 
-      const gpp = gramsPerPieceOf(ing, product);
-      const qty = ing.quantityBase;
-      const unit = ing.baseUnit;
+      // Herbe fraîche : quantités ramenées en grammes (un brin n'est pas un bouquet).
+      const herb = isFreshHerbKey(key) ? key : undefined;
+      const gpp = herb ? herbPieceGrams(product) : gramsPerPieceOf(ing, product);
+      let qty = ing.quantityBase;
+      let unit = ing.baseUnit;
+      if (herb && qty != null && unit && Number.isFinite(qty) && qty > 0) {
+        qty = herbGrams(qty, unit, ing.unit, herb);
+        unit = 'g';
+      }
       if (qty == null || !unit || !Number.isFinite(qty) || qty <= 0) {
         let b = g.buckets.find((x) => x.unit == null);
         if (!b) {
@@ -355,8 +396,9 @@ export function consolidateShopping(meals: readonly ConsolidateMeal[], opts: Con
         pushMeal(b, meal.mealId);
         continue;
       }
-      // Unité de regroupement : celle du conditionnement du produit d'abord, sinon la première rencontrée.
-      const packUnit = product?.packQty && product.packUnit ? product.packUnit : null;
+      // Unité de regroupement : celle du conditionnement du produit d'abord, sinon la première rencontrée
+      // (herbes fraîches : toujours en grammes).
+      const packUnit = !herb && product?.packQty && product.packUnit ? product.packUnit : null;
       const known = g.buckets.filter((x) => x.unit != null).sort((a, b) => (a.unit === packUnit ? -1 : b.unit === packUnit ? 1 : a.order - b.order));
       let placed = false;
       for (const b of known) {
@@ -366,6 +408,7 @@ export function consolidateShopping(meals: readonly ConsolidateMeal[], opts: Con
         b.units.add(ing.unit ?? null);
         b.bases.add(unit);
         if (b.gpp == null && gpp != null) b.gpp = gpp;
+        if (herb && !b.herb) b.herb = herb;
         pushMeal(b, meal.mealId);
         placed = true;
         break;
@@ -381,6 +424,7 @@ export function consolidateShopping(meals: readonly ConsolidateMeal[], opts: Con
           gpp,
           mealIds: [meal.mealId],
           order,
+          herb,
         };
         g.buckets.push(b);
       }
@@ -402,6 +446,7 @@ export function consolidateShopping(meals: readonly ConsolidateMeal[], opts: Con
 
   const pantryLeft = new Map<Uuid, number | null>((opts.pantry ?? []).map((p) => [p.id, p.quantityBase]));
   const coverage: PantryCoverage[] = [];
+  const uses: PantryUse[] = [];
   const lines: ConsolidatedLine[] = [];
 
   for (const { g, b } of raws.sort((x, y) => x.g.order - y.g.order || x.b.order - y.b.order)) {
@@ -424,19 +469,24 @@ export function consolidateShopping(meals: readonly ConsolidateMeal[], opts: Con
         if (fullyCovered) break;
         const left = pantryLeft.get(p.id);
         if (left === 0) continue;
+        const use = (takenBase: number | null) =>
+          uses.push({ pantryItemId: p.id, takenBase, mealIds: [...b.mealIds], ingredientKeys: keys, productId: g.product?.id ?? null });
         if (remaining == null || left == null || p.baseUnit == null) {
           // Quantité inconnue (d'un côté ou de l'autre) : l'article du placard couvre la ligne.
           fullyCovered = true;
           coverage.push({ label, pantryLabel: p.label, pantryItemId: p.id, fully: true });
+          use(null);
           break;
         }
-        const available = convertBase(left, p.baseUnit, b.unit as BaseUnit, b.gpp);
+        const herb = b.herb && b.unit === 'g' ? b.herb : null;
+        const available = herb ? pantryHerbGrams(left, p.baseUnit, herb) : convertBase(left, p.baseUnit, b.unit as BaseUnit, b.gpp);
         if (available == null || available <= 0) continue;
         const take = Math.min(available, remaining);
         remaining = round(remaining - take, 3);
         pantryQty = round(pantryQty + take, 3);
-        const backToItem = convertBase(take, b.unit as BaseUnit, p.baseUnit, b.gpp) ?? left;
+        const backToItem = (herb ? herbFromGrams(take, p.baseUnit, null, herb) : convertBase(take, b.unit as BaseUnit, p.baseUnit, b.gpp)) ?? left;
         pantryLeft.set(p.id, Math.max(0, round(left - backToItem, 3)));
+        use(Math.min(left, round(backToItem, 3)));
         if (total != null && remaining <= total * PANTRY_TOLERANCE + 1e-9) {
           fullyCovered = true;
           coverage.push({ label, pantryLabel: p.label, pantryItemId: p.id, fully: true });
@@ -456,6 +506,7 @@ export function consolidateShopping(meals: readonly ConsolidateMeal[], opts: Con
       displayBase,
       gramsPerPiece: b.gpp,
       pantryQty: pantryQty > 0 ? pantryQty : null,
+      herbKey: b.herb && b.unit === 'g' ? b.herb : null,
     };
     const fin = finalizeLine(draft);
     const { rayon, isFood } = rayonOf(g, label);
@@ -482,6 +533,7 @@ export function consolidateShopping(meals: readonly ConsolidateMeal[], opts: Con
     skippedStaples: [...staples.values()].sort((a, b) => a.localeCompare(b, 'fr')),
     skippedOptional: [...optional.values()].sort((a, b) => a.localeCompare(b, 'fr')),
     pantry: coverage,
+    pantryUse: uses,
   };
 }
 

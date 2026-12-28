@@ -7,6 +7,7 @@ import { cn } from '@/lib/cn';
 import { formatEuros, formatWeekRange, NBSP, plural } from '@/lib/format';
 import { foodEmojiFor } from '@/lib/visual';
 import { useRefMaps } from '@/api/queries/reference';
+import { useWeek } from '@/api/queries/weeks';
 
 /** Emojis distincts des articles de la liste (illustration « caddie »), non cochés d'abord. */
 function listEmojis(list: ShoppingListDetail, rayonEmoji: (code: string) => string | undefined, max: number): string[] {
@@ -49,6 +50,10 @@ export function ShoppingSummary({ list, onGenerate, generating, onFinish, finish
   const left = Math.max(0, list.estimatedCents - inCart);
   const emojis = listEmojis(list, (c) => rayon(c)?.emoji, 6);
   const generated = !!list.generatedAt;
+  // Courses en plusieurs passages : les tickets déjà enregistrés pour la semaine (autres listes,
+  // dépenses saisies à la main) entament le même budget que cette liste.
+  const week = useWeek(list.status === 'active' && list.budgetCents != null ? list.weekStartDate : null);
+  const spentBefore = week.data ? Math.max(0, (week.data.actualCostCents ?? 0) - (list.actualCents ?? 0)) : 0;
 
   return (
     <section
@@ -65,7 +70,14 @@ export function ShoppingSummary({ list, onGenerate, generating, onFinish, finish
         </p>
 
         <div className="mt-3 flex items-center justify-between gap-3">
-          <BudgetGauge valueCents={list.estimatedCents} budgetCents={list.budgetCents} label="Estimé" size="sm" className="-ml-1 shrink-0" />
+          <div className="-ml-1 flex shrink-0 flex-col items-center">
+            <BudgetGauge valueCents={list.estimatedCents + spentBefore} budgetCents={list.budgetCents} label="Estimé" size="sm" />
+            {spentBefore > 0 && (
+              <p className="tabular mt-1 max-w-[168px] text-center text-xs text-ink-soft">
+                dont {formatEuros(spentBefore)} déjà dépensés cette semaine
+              </p>
+            )}
+          </div>
           <div className="flex min-w-0 flex-col items-center text-center">
             <RingProgress value={ratio} size={92} thickness={10} tone="basil" aria-label={`${checked} articles pris sur ${total}`}>
               <span className="flex flex-col items-center leading-none">

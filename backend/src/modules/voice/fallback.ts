@@ -202,8 +202,11 @@ export function parseWhen(n: string, today: IsoDate, dir: Direction = 'future'):
     const d2 = dayNum(m[3]);
     const m2 = m[4] ? monthIndex(m[4]) : null;
     const m1 = m[2] ? monthIndex(m[2]) : m2 != null && d1 <= d2 ? m2 : null;
+    // L'année citée en fin d'expression (« du 28 décembre au 3 janvier 2027 ») est celle de la fin :
+    // le début est l'année d'avant si son mois suit celui de la fin.
     const y = m[5] ? Number(m[5]) : null;
-    const start = resolveDayOfMonth(today, d1, m1, y, 'future');
+    const yStart = y != null && m1 != null && m2 != null && m1 > m2 ? y - 1 : y;
+    const start = resolveDayOfMonth(today, d1, m1, yStart, 'future');
     let end = start ? resolveDayOfMonth(start, d2, m2, y, 'future') : null;
     if (start && end && end < start) end = null;
     if (start) range = { start, end: end ?? start };
@@ -229,11 +232,12 @@ export function parseWhen(n: string, today: IsoDate, dir: Direction = 'future'):
   blank(/\bavant[- ]hier\b/g, () => dates.add(addDays(today, -2)));
   blank(/\bdemain\b/g, () => dates.add(addDays(today, 1)));
   blank(/\bhier\b/g, () => dates.add(addDays(today, -1)));
+  // « dans huit jours » = dans une semaine, « dans quinze jours » = dans deux semaines (avant la règle générale).
+  blank(/\bdans (huit|quinze) jours\b/g, (m) => dates.add(addDays(today, m[1] === 'huit' ? 7 : 14)));
   blank(/\bdans (\d{1,2}|un|une|deux|trois|quatre|cinq|six|sept|huit|dix|quinze) (jours?|semaines?)\b/g, (m) => {
     const k = /^\d+$/.test(m[1]) ? Number(m[1]) : (NUMBER_WORDS[m[1]] ?? 0);
     dates.add(addDays(today, m[2].startsWith('semaine') ? k * 7 : k));
   });
-  blank(/\bdans huit jours\b/g, () => dates.add(addDays(today, 7)));
 
   // Dates explicites
   blank(/\b(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/g, (m) => {
@@ -588,18 +592,26 @@ interface MealTarget {
   mealId: Uuid | null;
 }
 
-function targetMeal(when: WhenResult, tokens: string[], dir: Direction, env: FallbackEnv): MealTarget {
+/**
+ * Repas visé. Sans jour cité, un plat nommé est cherché dans la semaine écoulée (`past`) ou à venir
+ * (`future`) ; avec `bothWays`, puis dans l'autre sens s'il n'y est pas (« annule le poulet »).
+ */
+function targetMeal(when: WhenResult, tokens: string[], dir: Direction, env: FallbackEnv, bothWays = false): MealTarget {
   const days = when.dates.length ? when.dates : when.range ? [when.range.start] : [];
   let pool = env.meals;
   if (days.length) pool = pool.filter((m) => days.includes(m.date));
   if (when.slots.length) pool = pool.filter((m) => when.slots.includes(m.slot));
   if (tokens.length) {
-    const window = days.length ? pool : env.meals.filter((m) => Math.abs(dayDiff(env.today, m.date)) <= 6 && (dir === 'past' ? m.date <= env.today : m.date >= addDays(env.today, -1)));
-    const ranked = window
-      .map((m) => ({ m, s: dishScore(tokens, m.title) }))
-      .filter((x) => x.s >= 0.5)
-      .sort((a, b) => b.s - a.s || Math.abs(dayDiff(env.today, a.m.date)) - Math.abs(dayDiff(env.today, b.m.date)) || (a.m.status === 'planned' ? -1 : 1));
-    if (ranked.length) return { date: ranked[0].m.date, slot: ranked[0].m.slot, mealId: ranked[0].m.id };
+    const near = (d: Direction) =>
+      env.meals.filter((m) => Math.abs(dayDiff(env.today, m.date)) <= 6 && (d === 'past' ? m.date <= env.today : m.date >= addDays(env.today, -1)));
+    const windows = days.length ? [pool] : bothWays ? [near(dir), near(dir === 'past' ? 'future' : 'past')] : [near(dir)];
+    for (const window of windows) {
+      const ranked = window
+        .map((m) => ({ m, s: dishScore(tokens, m.title) }))
+        .filter((x) => x.s >= 0.5)
+        .sort((a, b) => b.s - a.s || Math.abs(dayDiff(env.today, a.m.date)) - Math.abs(dayDiff(env.today, b.m.date)) || (a.m.status === 'planned' ? -1 : 1));
+      if (ranked.length) return { date: ranked[0].m.date, slot: ranked[0].m.slot, mealId: ranked[0].m.id };
+    }
   }
   if (days.length) {
     const slot = when.slots[0] ?? (pool.length === 1 ? pool[0].slot : dir === 'past' && days[0] === env.today ? lastMealMoment(env).slot : defaultSlot(env));
@@ -770,7 +782,7 @@ export function interpretFallback(text: string, env: FallbackEnv): FallbackResul
   const clauses = clausesOf(full);
   let lastMeal: MealTarget | null = null;
 
-  for (const c of clauses) {
+  for (const [ci, c] of clauses.entries()) {
     const n = c.t.n;
     switch (c.intent) {
       case 'memory': {
@@ -839,9 +851,10 @@ export function interpretFallback(text: string, env: FallbackEnv): FallbackResul
       case 'skip': {
         const pp = RE.postpone.exec(n);
         const srcN = pp ? n.slice(0, pp.index) : n;
-        const when = parseWhen(srcN, env.today, 'past');
+        const dir = skipDirection(srcN);
+        const when = parseWhen(srcN, env.today, dir);
         const tokens = dishTokens(when.rest);
-        const target = targetMeal(when, tokens, 'past', env);
+        const target = targetMeal(when, tokens, dir, env, true);
         const reasonM = /\b(?:parce qu'|parce que|car |pas eu le temps|trop fatigues?|on etait|on a mange (?:dehors|au restaurant|chez)|on est sortis|imprevu|on n'avait pas)/.exec(n);
         const reason = reasonM
           ? capitalize(
@@ -851,25 +864,30 @@ export function interpretFallback(text: string, env: FallbackEnv): FallbackResul
             )
           : null;
         const action: Extract<VoiceAction, { type: 'skip_meal' }> = { type: 'skip_meal', date: target.date, slot: target.slot, mealId: target.mealId, reason: reason || null, action: 'cancel', targetDate: null, targetSlot: null };
-        if (pp) applyPostpone(action, n.slice(pp.index), env);
+        if (pp) applyPostpone(action, postponeTarget(n.slice(pp.index), env.today), env);
         actions.push(action);
         lastMeal = target;
         break;
       }
       case 'postpone': {
         const prev = actions[actions.length - 1];
+        const pp = RE.postpone.exec(n);
         if (prev && prev.type === 'skip_meal') {
-          applyPostpone(prev, n, env);
+          // « …, on les décale à demain » / « …, demain on les fera » : toute la proposition donne la cible.
+          applyPostpone(prev, postponeTarget(n, env.today), env);
           break;
         }
-        const pp = RE.postpone.exec(n);
-        const before = pp ? n.slice(0, pp.index) : '';
+        // « Le poulet de jeudi, on le décale à samedi » : la proposition précédente (sans intention) désigne le repas.
+        const lead = ci > 0 && clauses[ci - 1].intent === null ? clauses[ci - 1].t.n + ' ' : '';
+        const before = lead + (pp ? n.slice(0, pp.index) : '');
         const after = pp ? n.slice(pp.index + pp[0].length) : n;
-        // « décale les lasagnes à demain » : le plat est après le verbe, la date cible aussi.
+        // « décale les lasagnes de mercredi à vendredi » : le repas d'origine (plat, « de mercredi ») est avant
+        // le « à » qui introduit la date cible ; un report vise par défaut un repas à venir.
+        const split = splitPostpone(after, env.today);
         const tokens = dishTokens(parseWhen(before + ' ' + after, env.today, 'future').rest);
-        const source = targetMeal(parseWhen(before, env.today, 'past'), tokens, 'future', env);
+        const source = targetMeal(parseWhen(split ? `${before} ${split.source}` : before, env.today, 'future'), tokens, 'future', env, true);
         const action: Extract<VoiceAction, { type: 'skip_meal' }> = { type: 'skip_meal', date: source.date, slot: source.slot, mealId: source.mealId, reason: null, action: 'postpone', targetDate: null, targetSlot: null };
-        applyPostpone(action, after, env);
+        applyPostpone(action, split ? split.target : after, env);
         actions.push(action);
         lastMeal = source;
         break;
@@ -937,10 +955,47 @@ export function interpretFallback(text: string, env: FallbackEnv): FallbackResul
   return { reply: cleanSpaces([...answers, summary, ...notes].filter(Boolean).join(' ')), actions };
 }
 
+/** Formes passées (« on n'a pas fait », « pas eu le temps », « on a annulé ») : le repas visé est derrière nous. */
+const SKIP_PAST = /\b(?:n'a|a|n'avons|avons|n'ai|ai|n'ont|ont|n'avait|avait|n'avions|avions) pas\b|\bpas eu le temps\b|\b(?:a|avons|ai|ont) (?:annule|saute|zappe)\b/;
+/** Formes à venir (« annule », « on ne fera pas », « on zappe ») : le repas visé est devant nous. */
+const SKIP_FUTURE = /\b(?:annule|annuler|annulez|zappe|zapper|zappez|saute|sauter|sautez|laisse tomber|va pas|vais pas|allons pas|vont pas|fera pas|ferons pas|feront pas|mangera pas|mangerons pas|mangeront pas|fait pas|fais pas|faisons pas)\b/;
+
+function skipDirection(n: string): Direction {
+  if (SKIP_PAST.test(n)) return 'past';
+  return SKIP_FUTURE.test(n) ? 'future' : 'past';
+}
+
+const POSTPONE_PREP = /(?:^|\s)(?:a|au|pour|jusqu'a|jusqu'au)\s+/g;
+
+/**
+ * Sépare « <repas d'origine> à <date cible> » (texte après le verbe de report) : dernier « à|au|pour|jusqu'à »
+ * suivi d'un jour (à défaut d'un créneau seul). null s'il n'y en a pas.
+ */
+function splitPostpone(n: string, today: IsoDate): { source: string; target: string } | null {
+  let dated: { start: number; end: number } | null = null;
+  let slotOnly: { start: number; end: number } | null = null;
+  for (const m of n.matchAll(POSTPONE_PREP)) {
+    const end = m.index + m[0].length;
+    const w = parseWhen(n.slice(end), today, 'future');
+    if (w.dates.length || w.range) dated = { start: m.index, end };
+    else if (w.slots.length) slotOnly = { start: m.index, end };
+  }
+  const cut = dated ?? slotOnly;
+  return cut ? { source: n.slice(0, cut.start), target: n.slice(cut.end) } : null;
+}
+
+/** Partie « date cible » d'un report (sans le repas d'origine). */
+function postponeTarget(n: string, today: IsoDate): string {
+  return splitPostpone(n, today)?.target ?? n;
+}
+
 function applyPostpone(action: Extract<VoiceAction, { type: 'skip_meal' }>, n: string, env: FallbackEnv): void {
-  const ref = action.date >= env.today ? action.date : env.today;
+  // Un jour de semaine se lit après le repas d'origine (« de jeudi à samedi ») ; « demain » part d'aujourd'hui.
+  const relative = /\b(?:demain|apres[- ]demain|aujourd'hui|ce soir|ce midi|dans \S+ (?:jours?|semaines?))\b/.test(n);
+  const ref = !relative && action.date >= env.today ? action.date : env.today;
   const when = parseWhen(n, ref, 'future');
-  let date = when.dates[0] ?? when.range?.start ?? null;
+  // Dernière date citée : « de mercredi à vendredi » sans « à » isolable vise vendredi.
+  let date = when.dates[when.dates.length - 1] ?? when.range?.start ?? null;
   if (!date) date = addDays(action.date >= env.today ? action.date : env.today, 1);
   if (date === action.date && !when.slots.length) date = addDays(date, 1);
   action.action = 'postpone';

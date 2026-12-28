@@ -72,6 +72,29 @@ let loaded = false;
 const waiters = new Map<string, Waiter[]>();
 const listeners = new Set<() => void>();
 
+/**
+ * Identifiants provisoires déjà créés sur le serveur (tempId -> id serveur). L'interface peut encore
+ * tenir l'article provisoire (fiche ouverte, confirmation « Retirer », choix d'un produit) quand l'ajout
+ * est confirmé : ses modifications suivantes visent alors l'article serveur au lieu d'être perdues.
+ */
+const RESOLVED_MAX = 200;
+let resolvedIds = new Map<string, string>();
+
+function rememberResolved(tempId: string, id: string) {
+  resolvedIds.delete(tempId);
+  resolvedIds.set(tempId, id);
+  while (resolvedIds.size > RESOLVED_MAX) {
+    const oldest = resolvedIds.keys().next().value;
+    if (oldest === undefined) break;
+    resolvedIds.delete(oldest);
+  }
+}
+
+/** Identifiant serveur d'un article (celui de l'ajout confirmé pour un identifiant provisoire). */
+export function resolveItemId(id: string): string {
+  return isTempId(id) ? (resolvedIds.get(id) ?? id) : id;
+}
+
 function pendingItemIds(): Set<string> {
   return new Set(ops.map((o) => (o.kind === 'add' ? o.tempId : o.itemId)));
 }
@@ -107,10 +130,12 @@ function writeJson(key: string, value: unknown) {
 interface StoredQueue {
   householdId: string | null;
   ops: PendingOp[];
+  /** Ajouts confirmés : [tempId, id serveur] (pour les autres onglets et l'interface encore ouverte). */
+  resolved?: [string, string][];
 }
 
 function persistQueue() {
-  writeJson(QUEUE_KEY, ops.length ? ({ householdId, ops } satisfies StoredQueue) : null);
+  writeJson(QUEUE_KEY, ops.length || resolvedIds.size ? ({ householdId, ops, resolved: [...resolvedIds] } satisfies StoredQueue) : null);
 }
 
 function loadQueue() {
@@ -120,6 +145,9 @@ function loadQueue() {
   if (stored && Array.isArray(stored.ops)) {
     ops = stored.ops.filter((o) => o && typeof o.opId === 'string');
     householdId = stored.householdId ?? null;
+    resolvedIds = new Map(
+      (Array.isArray(stored.resolved) ? stored.resolved : []).filter((e): e is [string, string] => Array.isArray(e) && typeof e[0] === 'string' && typeof e[1] === 'string'),
+    );
   }
   status = { ...status, pending: ops.length, itemIds: pendingItemIds() };
 }
@@ -132,9 +160,10 @@ function currentHouseholdId(qc: QueryClient): string | null {
 function checkHousehold(qc: QueryClient) {
   const hid = currentHouseholdId(qc);
   if (!hid) return;
-  if (householdId && householdId !== hid && ops.length) {
+  if (householdId && householdId !== hid && (ops.length || resolvedIds.size)) {
     for (const op of ops) settleWaiters(op.opId, { status: 'queued' });
     ops = [];
+    resolvedIds = new Map();
   }
   householdId = hid;
   persistQueue();
@@ -323,8 +352,10 @@ export interface UpdateInput {
 const FOLDABLE: (keyof UpdateShoppingItemRequest)[] = ['label', 'quantityText', 'packages', 'note', 'rayon', 'isFood', 'productId'];
 
 /** Modification d'un article (cocher, paquets, libellé, note, produit…). */
-export function enqueueUpdate(qc: QueryClient, input: UpdateInput): Promise<SyncOutcome> {
+export function enqueueUpdate(qc: QueryClient, rawInput: UpdateInput): Promise<SyncOutcome> {
   start(qc);
+  // Article provisoire dont l'ajout a déjà été confirmé : on vise l'article serveur.
+  const input: UpdateInput = { ...rawInput, id: resolveItemId(rawInput.id) };
   const found = findItem(qc, input.id);
   const listId = found?.list.id ?? '';
   const patch: UpdateShoppingItemRequest = { ...input.patch };
@@ -383,8 +414,9 @@ export function enqueueUpdate(qc: QueryClient, input: UpdateInput): Promise<Sync
 }
 
 /** Suppression d'un article. */
-export function enqueueDelete(qc: QueryClient, itemId: string): Promise<SyncOutcome> {
+export function enqueueDelete(qc: QueryClient, rawItemId: string): Promise<SyncOutcome> {
   start(qc);
+  const itemId = resolveItemId(rawItemId);
   const found = findItem(qc, itemId);
   const listId = found?.list.id ?? '';
   updateLists(
@@ -435,6 +467,7 @@ async function send(qc: QueryClient, op: PendingOp, effects: FlushEffects): Prom
   if (op.kind === 'add') {
     const item = await api.post<ShoppingItemDto>(`/shopping/lists/${op.listId}/items`, op.body);
     replaceId(op.tempId, item.id);
+    rememberResolved(op.tempId, item.id);
     updateLists(
       qc,
       (l) => l.id === op.listId,
@@ -584,6 +617,7 @@ export function hasPendingFor(listId: string): boolean {
 export function clearOfflineData() {
   for (const o of ops) settleWaiters(o.opId, { status: 'queued' });
   ops = [];
+  resolvedIds = new Map();
   householdId = null;
   writeJson(QUEUE_KEY, null);
   writeJson(SNAPSHOT_KEY, null);
@@ -617,6 +651,7 @@ export function start(qc: QueryClient) {
     if (e.key !== QUEUE_KEY || flushing) return;
     loaded = false;
     ops = [];
+    resolvedIds = new Map();
     loadQueue();
     if (client) reapplyOverlay(client);
     emit();

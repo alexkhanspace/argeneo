@@ -82,6 +82,35 @@ export function useBulkAdd() {
   });
 }
 
+export interface QuickAddPantryInput {
+  /** Articles déjà au placard (sans date) dont on renseigne la date : PATCH /pantry/:id. */
+  dates: { id: Uuid; patch: UpdatePantryItemRequest }[];
+  /** Nouveaux articles : POST /pantry/bulk. */
+  items: PantryItemInput[];
+  /** Appelé après chaque date enregistrée (en cas d'échec plus loin, ces lignes sont déjà faites). */
+  onDated?: (id: Uuid) => void;
+}
+
+/**
+ * Saisie rapide des dates (dictée) : date des articles déjà rangés, puis ajout des autres.
+ * Les PATCH (idempotents) passent d'abord, l'ajout groupé (tout ou rien) en dernier.
+ */
+export function useQuickAddPantry() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ dates, items, onDated }: QuickAddPantryInput): Promise<{ dated: PantryItemDto[]; created: PantryItemDto[] }> => {
+      const dated: PantryItemDto[] = [];
+      for (const d of dates) {
+        dated.push(await api.patch<PantryItemDto>(`/pantry/${d.id}`, d.patch));
+        onDated?.(d.id);
+      }
+      const created = items.length ? await api.post<PantryItemDto[]>('/pantry/bulk', { items }) : [];
+      return { dated, created };
+    },
+    onSettled: () => invalidateAfterPantryChange(qc),
+  });
+}
+
 interface CacheSnapshot {
   key: QueryKey;
   data: unknown;
@@ -144,7 +173,7 @@ export function useDeletePantryItem() {
 
 /**
  * POST /pantry/parse : texte ou dictée (WAV) → articles proposés, à vérifier avant l'ajout.
- * Rien n'est enregistré : envoyer ensuite les articles validés à useBulkAdd().
+ * Rien n'est enregistré : envoyer ensuite les articles validés à useQuickAddPantry() (ou useBulkAdd()).
  */
 export function useParsePantry() {
   return useMutation({

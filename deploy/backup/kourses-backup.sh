@@ -29,6 +29,10 @@ fail() { printf 'ERREUR : %s\n' "$*" >&2; exit 1; }
 [[ "${MIN_FREE_MB}" =~ ^[0-9]+$ ]] || fail "KOURSES_BACKUP_MIN_FREE_MB invalide : ${MIN_FREE_MB}"
 
 # Lancé à la main (hors systemd) par root : on relit le fichier d'environnement.
+# Les fichiers créés appartiennent alors à root : la sauvegarde suivante du service
+# (utilisateur kourses) doit pouvoir les remplacer et les supprimer, d'où le dossier
+# appartenant à kourses et l'état écrit par renommage (étape 2). Préférer :
+#   sudo systemctl start kourses-backup.service
 if [[ -z "${KOURSES_DB_PASSWORD:-}" && -r "${ENV_FILE}" ]]; then
   KOURSES_DB_PASSWORD="$(awk 'index($0, "KOURSES_DB_PASSWORD=") == 1 { v = substr($0, 21) } END { print v }' "${ENV_FILE}")"
 fi
@@ -45,7 +49,7 @@ DB_FILE="kourses-db-${STAMP}.dump"
 MEDIA_FILE="kourses-media-${STAMP}.tar.gz"
 STATE_FILE=".media-fingerprint"
 
-cleanup() { rm -f -- "${DB_FILE}.partial" "${MEDIA_FILE}.partial"; }
+cleanup() { rm -f -- "${DB_FILE}.partial" "${MEDIA_FILE}.partial" "${STATE_FILE}.tmp"; }
 trap cleanup EXIT
 
 # --- 0. Espace disque : ne jamais remplir le disque partagé avec Argeneo ---------
@@ -91,7 +95,13 @@ if [[ -d "${MEDIA_DIR}" ]]; then
     mv -f -- "${MEDIA_FILE}.partial" "${MEDIA_FILE}"
     log "Photos : ${BACKUP_DIR}/${MEDIA_FILE} ($(du -h "${MEDIA_FILE}" | cut -f1))"
   fi
-  printf '%s %s\n' "${fingerprint}" "${MEDIA_FILE}" > "${STATE_FILE}"
+  # Écriture par renommage : un état laissé par un lancement manuel en root (0600)
+  # ne peut pas être réécrit par l'utilisateur kourses, mais il peut être remplacé
+  # (dossier appartenant à kourses). Sans cela, set -e arrêterait chaque nuit la
+  # sauvegarde avant la rétention.
+  rm -f -- "${STATE_FILE}.tmp"
+  printf '%s %s\n' "${fingerprint}" "${MEDIA_FILE}" > "${STATE_FILE}.tmp"
+  mv -f -- "${STATE_FILE}.tmp" "${STATE_FILE}"
 else
   log "Pas de dossier photos (${MEDIA_DIR}) : rien à archiver."
 fi

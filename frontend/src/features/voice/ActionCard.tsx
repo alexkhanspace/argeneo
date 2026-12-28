@@ -30,7 +30,7 @@ import { cn } from '@/lib/cn';
 import { daysBetween, formatDateFr, formatEuros, formatMinutes, formatWeekRange, NBSP, plural } from '@/lib/format';
 import { foodEmojiFor } from '@/lib/visual';
 import { ActionEditor } from './ActionEditors';
-import { ACTION_LOOK, describeAction, isExecutable, momentFr, RATING_OPTIONS, type ActionCardState } from './model';
+import { ACTION_LOOK, describeAction, isExecutable, momentFr, RATING_OPTIONS, type ActionCardState, type VoiceActionUpdate } from './model';
 
 const ICONS: Record<VoiceActionType, ComponentType<LucideProps>> = {
   add_shopping_items: ShoppingCart,
@@ -54,7 +54,7 @@ export interface ActionCardProps {
   persons: PersonDto[];
   /** Exécution globale en cours : édition et bascule « ignorer » verrouillées. */
   locked: boolean;
-  onChange: (action: VoiceAction) => void;
+  onChange: (update: VoiceActionUpdate) => void;
   onToggleIgnore: (ignored: boolean) => void;
   onRetry: () => void;
   onChooseSwap: (index: number) => void;

@@ -178,6 +178,24 @@ describe('statistiques', () => {
     expect(e.skipRateByWeekday.every((d) => d.planned === 0 && d.rate === 0)).toBe(true);
   });
 
+  it('afficher une semaine (créneaux vides) ne change pas les statistiques', async () => {
+    const h = await createOtherHousehold(ctx, 'consulte@test.local');
+    await ctx.db.exec('UPDATE households SET weekly_budget_cents = 15000 WHERE id = $1', [h.householdId]);
+    const r = await seedRecipe(ctx.db, h.householdId, 'Omelette');
+    await seedMeal(ctx.db, h.householdId, { date: today, slot: 'lunch', recipeId: r, status: 'cooked', estimatedCents: 500 });
+    // Semaine en cours affichée : ses autres créneaux « à planifier » restent vides et ne sont pas « prévus ».
+    expect((await h.get(`/api/weeks/${M0}`)).statusCode).toBe(200);
+    const before = await stats('', h);
+    expect(before.period?.weeks).toBe(1);
+    expect(before.totals).toMatchObject({ budgetCents: 15000, mealsPlanned: 1, mealsCooked: 1 });
+    expect(before.skipRateByWeekday.reduce((sum, d) => sum + d.planned, 0)).toBe(1);
+    // Semaines passées (antérieures à la création du foyer) affichées : ni période allongée, ni budget doublé.
+    for (const start of [W1, W2]) expect((await h.get(`/api/weeks/${start}`)).statusCode).toBe(200);
+    const slots = await ctx.db.one<{ n: number }>('SELECT count(*)::int AS n FROM meals WHERE household_id = $1', [h.householdId]);
+    expect(slots.n).toBeGreaterThan(20);
+    expect(await stats('', h)).toEqual(before);
+  });
+
   it('un coût estimé nul (prix inconnus) ne fausse ni l’estimé ni les moyennes', async () => {
     const h = await createOtherHousehold(ctx, 'sans-prix@test.local');
     const r = await seedRecipe(ctx.db, h.householdId, 'Omelette');

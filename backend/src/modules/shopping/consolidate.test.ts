@@ -35,6 +35,10 @@ const TO_BASE: Partial<Record<UnitCode, [BaseUnit, number]>> = {
   l: ['ml', 1000],
   piece: ['piece', 1],
   gousse: ['piece', 1],
+  tranche: ['piece', 1],
+  brin: ['piece', 1],
+  feuille: ['piece', 1],
+  botte: ['piece', 1],
   cas: ['ml', 15],
   cac: ['ml', 5],
   pincee: ['g', 0.5],
@@ -161,7 +165,8 @@ describe('consolidateShopping — cumul et conversions', () => {
     expect(creme.label).toBe('Crème fraîche');
     const persil = r.lines.find((l) => l.ingredientKey === 'persil')!;
     expect(persil.product).toBeNull();
-    expect(persil.lineKey).toBe('k:persil|piece');
+    // Herbe fraîche : comptée en grammes (1 pièce = 1 brin ≈ 1 g).
+    expect(persil.lineKey).toBe('k:persil|g');
     expect(persil.neededQty).toBe(3);
     expect(persil.packages).toBe(1);
     expect(persil.priceCents).toBeNull();
@@ -331,6 +336,75 @@ describe('consolidateShopping — placard', () => {
     });
     expect(r.lines[0].neededQty).toBe(300);
     expect(r.pantry).toEqual([]);
+  });
+});
+
+describe('herbes fraîches et lots à la pièce', () => {
+  const BOUQUET = prod({ id: 20, label: 'Persil frais (bouquet)', rayon: 'fruits_legumes', packQty: 1, packUnit: 'piece', priceCents: 99, effectivePriceCents: 99 });
+  const POT = prod({ id: 21, label: 'Basilic frais (pot)', rayon: 'fruits_legumes', packQty: 1, packUnit: 'piece', priceCents: 199, effectivePriceCents: 199 });
+  const BARQUETTE = prod({ id: 22, label: 'PERSIL PLAT LES CRUDETTES.11G', rayon: 'fruits_legumes', packQty: 11, packUnit: 'g', priceCents: 129, effectivePriceCents: 129 });
+
+  it('un brin, une feuille ou une cuillère ne sont pas un bouquet ni un pot', () => {
+    const r = consolidateShopping([
+      meal('m1', [
+        ing('persil plat', 3, 'cas', { product: BOUQUET, ingredientKey: 'persil plat', gramsPerPiece: 1 }),
+        ing('basilic', 6, 'feuille', { product: POT, ingredientKey: 'basilic', gramsPerPiece: 1 }),
+      ]),
+    ]);
+    const persil = r.lines.find((l) => l.ingredientKey === 'persil plat')!;
+    expect(persil).toMatchObject({ packages: 1, estimatedCents: 99, baseUnit: 'g', neededQty: 9 });
+    expect(plain(persil.needText)).toBe('3 c. à soupe nécessaires');
+    const basilic = r.lines.find((l) => l.ingredientKey === 'basilic')!;
+    expect(basilic).toMatchObject({ packages: 1, estimatedCents: 199 });
+    expect(plain(basilic.needText)).toBe('6 feuilles nécessaires');
+    expect(plain(packagesText(persil.packages, BOUQUET, { priceCents: 99, packQty: 1, packUnit: 'piece' }))).toBe('1 pièce');
+  });
+
+  it('herbes : botte = bouquet, grandes quantités, produit au poids, placard', () => {
+    const r = consolidateShopping([
+      meal('m1', [ing('persil', 2, 'botte', { product: BOUQUET, ingredientKey: 'persil' })]),
+      meal('m2', [ing('persil', 10, 'cas', { product: BOUQUET, ingredientKey: 'persil' })]),
+    ]);
+    // 2 bottes (60 g) + 10 c. à soupe (30 g) = 90 g -> 3 bouquets.
+    expect(r.lines).toHaveLength(1);
+    expect(r.lines[0]).toMatchObject({ neededQty: 90, packages: 3 });
+    expect(plain(r.lines[0].needText)).toBe('90 g nécessaires');
+    const w = consolidateShopping([meal('m1', [ing('persil plat', 3, 'cas', { product: BARQUETTE, ingredientKey: 'persil plat' })])]);
+    expect(w.lines[0]).toMatchObject({ neededQty: 9, packages: 1 });
+    const left = consolidateShopping([meal('m1', [ing('persil plat', 3, 'cas', { product: BOUQUET, ingredientKey: 'persil plat' })])], {
+      // Reste d'un repas annulé (3 c. à soupe = 45 ml) : couvre le même besoin.
+      pantry: [{ id: 'p1', label: 'Persil plat', ingredientKey: 'persil plat', productId: null, quantityBase: 45, baseUnit: 'ml' }],
+    });
+    expect(left.lines).toEqual([]);
+    expect(left.pantry[0]).toMatchObject({ fully: true });
+    // Herbe séchée : pas concernée (cuillère = 15 ml, poids de l'eau).
+    const dried = prod({ id: 23, label: 'PERSIL LYOPHILISE 15G', packQty: 15, packUnit: 'g', priceCents: 199, effectivePriceCents: 199 });
+    const d = consolidateShopping([meal('m1', [ing('persil séché', 1, 'cas', { product: dried, ingredientKey: 'persil seche' })])]);
+    expect(d.lines[0]).toMatchObject({ baseUnit: 'g', neededQty: 15, packages: 1 });
+  });
+
+  it('pièces comptées : l’élément réel du lot prime sur le poids estimé', () => {
+    const steaks = prod({ id: 30, label: 'Steaks hachés 5 % MG (4 × 100 g)', rayon: 'boucherie', packQty: 400, packUnit: 'g', packCount: 4, priceCents: 499, effectivePriceCents: 499 });
+    const jambon = prod({ id: 31, label: 'JAMBON SUPERIEUR AC 4T VPF 160', rayon: 'charcuterie_traiteur', packQty: 160, packUnit: 'g', packCount: 4, priceCents: 199, effectivePriceCents: 199 });
+    const painDeMie = prod({ id: 32, label: 'PAIN DE MIE 2X12 TRANCHES 550G', rayon: 'boulangerie', packQty: 550, packUnit: 'g', packCount: 2, priceCents: 189, effectivePriceCents: 189 });
+    const r = consolidateShopping([
+      meal('m1', [
+        ing('steaks hachés', 4, null, { product: steaks, ingredientKey: 'steak hache', gramsPerPiece: 125 }),
+        ing('jambon blanc', 4, 'tranche', { product: jambon, ingredientKey: 'jambon blanc', gramsPerPiece: 45 }),
+        ing('pain de mie', 8, 'tranche', { product: painDeMie, ingredientKey: 'pain de mie', gramsPerPiece: 25 }),
+      ]),
+    ]);
+    const by = (k: string) => r.lines.find((l) => l.ingredientKey === k)!;
+    expect(by('steak hache')).toMatchObject({ packages: 1, estimatedCents: 499 });
+    expect(plain(by('steak hache').needText)).toBe('4 steaks hachés nécessaires');
+    expect(by('jambon blanc')).toMatchObject({ packages: 1, estimatedCents: 199 });
+    // « 2X12 » : deux sachets de 12 tranches, pas deux tranches de 275 g -> estimation conservée.
+    expect(by('pain de mie')).toMatchObject({ packages: 1 });
+    // 5 steaks : 2 boîtes de 4 ; une valeur saisie (différente de l'estimation) reste prioritaire.
+    const five = consolidateShopping([meal('m1', [ing('steaks hachés', 5, null, { product: steaks, ingredientKey: 'steak hache', gramsPerPiece: 125 })])]);
+    expect(five.lines[0].packages).toBe(2);
+    const typed = consolidateShopping([meal('m1', [ing('steaks hachés', 3, null, { product: steaks, ingredientKey: 'steak hache', gramsPerPiece: 180 })])]);
+    expect(typed.lines[0].packages).toBe(2);
   });
 });
 

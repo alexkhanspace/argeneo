@@ -31,6 +31,13 @@ export interface CardResult {
   suggestions?: ReportMissingResponse['suggestions'];
 }
 
+/**
+ * Modification d'une carte : nouvelle action, ou fonction appliquée à l'action COURANTE de la carte.
+ * Les synchronisations automatiques (repas trouvé pour la date choisie…) utilisent la forme fonction :
+ * plusieurs effets d'un même rendu ne s'écrasent pas à partir d'une copie périmée de l'action.
+ */
+export type VoiceActionUpdate = VoiceAction | ((current: VoiceAction) => VoiceAction);
+
 export interface ActionCardState {
   key: string;
   action: VoiceAction;
@@ -59,6 +66,8 @@ export function isExecutable(a: VoiceAction): boolean {
       return !!a.mealId;
     case 'add_shopping_items':
     case 'report_missing':
+      // Une ligne vide (« Ajouter un article » non rempli) serait refusée par le serveur.
+      return a.items.length > 0 && a.items.every((i) => i.label.trim().length > 0 || i.productId != null);
     case 'add_pantry_items':
       return a.items.length > 0;
     case 'set_absence':

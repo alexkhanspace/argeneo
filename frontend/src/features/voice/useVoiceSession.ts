@@ -7,7 +7,7 @@ import { isAiUnavailableError } from '@/api/queries/ai';
 import { useVoiceConfirm, useVoiceInterpret } from '@/api/queries/voice';
 import { plural, todayIso } from '@/lib/format';
 import { applySwapProposal, executeVoiceAction } from './execute';
-import { answersOf, describeAction, isExecutable, toCards, type ActionCardState } from './model';
+import { answersOf, describeAction, isExecutable, toCards, type ActionCardState, type VoiceActionUpdate } from './model';
 import { toVoiceContext, type VoicePageContext } from './pageContext';
 
 /**
@@ -251,10 +251,15 @@ export function useVoiceSession() {
     reject,
     startOver,
     chooseSwap,
-    setCardAction: (key: string, action: VoiceAction) => {
-      // Une carte bloquée (repas introuvable, liste vide…) se réactive dès qu'elle devient exécutable.
+    setCardAction: (key: string, update: VoiceActionUpdate) => {
+      // La forme fonction s'applique à l'action COURANTE (cardsRef, à jour de façon synchrone) :
+      // deux synchronisations d'un même rendu ne s'écrasent pas.
       const card = cardsRef.current.find((c) => c.key === key);
-      const wasBlocked = !!card && !isExecutable(card.action);
+      if (!card) return;
+      const action = typeof update === 'function' ? update(card.action) : update;
+      if (action === card.action) return;
+      // Une carte bloquée (repas introuvable, liste vide…) se réactive dès qu'elle devient exécutable.
+      const wasBlocked = !isExecutable(card.action);
       const nowOk = isExecutable(action);
       updateCard(key, { action, ...(nowOk ? (wasBlocked ? { ignored: false } : {}) : { ignored: true }) });
     },

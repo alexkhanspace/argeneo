@@ -9,7 +9,8 @@ import { getRecipeSummaries } from '../recipes/service';
  * (semaine en cours comprise), sans remonter avant le début d'activité du foyer.
  *
  * Définitions (voir API.md) :
- *  - repas comptés : `kind` « recipe » ou « leftovers » (hors repas à l'extérieur / libres) ;
+ *  - repas comptés : `kind` « recipe » ou « leftovers » (hors repas à l'extérieur / libres), hors créneaux
+ *    « à planifier » restés vides (créés en affichant une semaine) ;
  *  - estimé : Σ `meals.estimated_cost_cents` de la semaine, hors repas reportés (comptés à leur
  *    nouvelle date) — même règle que le budget conseillé ; null si aucun coût connu (somme nulle) ;
  *  - réel : Σ `expenses`, rattachées à leur semaine de menu, sinon à la semaine du ticket ;
@@ -21,7 +22,12 @@ import { getRecipeSummaries } from '../recipes/service';
  */
 
 export const TOP_RECIPES_LIMIT = 5;
-const MEAL_KINDS = "m.kind IN ('recipe', 'leftovers')";
+// Créneau « à planifier » vide (isToPlan de weeks/service.ts) : créé dès qu'on affiche la semaine, ce n'est pas un repas prévu.
+const MEAL_KINDS =
+  "(m.kind IN ('recipe', 'leftovers') AND NOT (m.kind = 'recipe' AND m.recipe_id IS NULL AND m.title_override IS NULL AND m.status = 'planned'))";
+// Repas renseigné (hasContent de weeks/service.ts).
+const HAS_CONTENT =
+  "(m.recipe_id IS NOT NULL OR m.kind IN ('leftovers', 'out') OR m.status <> 'planned' OR m.title_override IS NOT NULL)";
 const NOT_POSTPONED = "NOT (m.status = 'skipped' AND coalesce(m.skipped_action, '') = 'postponed')";
 
 function n(v: unknown): number {
@@ -39,15 +45,18 @@ function round3(x: number): number {
   return Math.round(x * 1000) / 1000;
 }
 
-/** Période couverte : lundi de début (borné au début d'activité du foyer) → dimanche de la semaine en cours. */
+/**
+ * Période couverte : lundi de début (borné au début d'activité du foyer) → dimanche de la semaine en cours.
+ * Début d'activité : création du foyer, premier repas renseigné ou première dépense. Une semaine affichée
+ * (ensureWeek crée la semaine et ses créneaux vides) ne compte pas : la consulter ne change pas les stats.
+ */
 export async function statsPeriod(db: Queryable, householdId: Uuid, weeks: number, today: IsoDate): Promise<{ from: IsoDate; to: IsoDate; mondays: IsoDate[] }> {
   const current = mondayOf(today);
   const requested = addDays(current, -7 * (weeks - 1));
   const first = await db.one<{ first_day: IsoDate | null }>(
     `SELECT LEAST(
         (h.created_at AT TIME ZONE 'Europe/Paris')::date,
-        (SELECT min(start_date) FROM weeks WHERE household_id = h.id),
-        (SELECT min(date) FROM meals WHERE household_id = h.id),
+        (SELECT min(m.date) FROM meals m WHERE m.household_id = h.id AND ${HAS_CONTENT}),
         (SELECT min(date) FROM expenses WHERE household_id = h.id)
       ) AS first_day
        FROM households h WHERE h.id = $1`,

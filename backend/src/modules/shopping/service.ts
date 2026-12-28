@@ -20,7 +20,7 @@ import type {
 import { Db, type Queryable } from '../../db/pool';
 import { MEAL_SLOT_ORDER, RAYON_BY_CODE } from '../../domain/reference';
 import { rayonFromLabel } from '../../domain/rayons';
-import { round } from '../../domain/units';
+import { convertBase, round } from '../../domain/units';
 import { addDays, daysBetween, mondayOf, todayParis } from '../../lib/dates';
 import { conflict, notFound } from '../../lib/errors';
 import { logEvent } from '../../lib/events';
@@ -29,7 +29,7 @@ import { createExpense } from '../memory/expenses';
 import { createPantryItems, updatePantryItem, type PantryItemInputParsed } from '../pantry/service';
 import { guessLocation } from '../pantry/parse';
 import { getScaledIngredientsBatch } from '../recipes/cost';
-import { effectiveGramsPerPiece } from '../recipes/pricing';
+import { effectiveGramsPerPiece, herbPieceGrams, isFreshHerbKey } from '../recipes/pricing';
 import { gramsPerPieceFor, keyOf } from '../recipes/ingredients';
 import { pickCandidate, searchTextForKey, setIngredientLink } from '../recipes/matching';
 import { buildWeek, ensureWeek, loadMealRow } from '../weeks/service';
@@ -41,9 +41,11 @@ import {
   linePrice,
   packagesText,
   packFor,
+  PANTRY_TOLERANCE,
   type ConsolidateMeal,
   type ConsolidatedLine,
   type PantryStock,
+  type PantryUse,
 } from './consolidate';
 import type {
   AddItemParsed,
@@ -206,6 +208,12 @@ function slotKey(date: IsoDate, slot: MealSlot): string {
 
 const inTransaction = <T>(db: Queryable, fn: (q: Queryable) => Promise<T>): Promise<T> => (db instanceof Db ? db.tx(fn) : fn(db));
 
+/** Poids d'une pièce pour une ligne « menu » (herbe fraîche : bouquet ou pot du produit, comme consolidate.ts). */
+function menuGramsPerPiece(key: string | null, product: ProductSummary | null): number | null {
+  if (isFreshHerbKey(key)) return herbPieceGrams(product);
+  return effectiveGramsPerPiece(key ? gramsPerPieceFor(key) : null, product, { key });
+}
+
 // =============================================================================
 // Liste active
 // =============================================================================
@@ -354,6 +362,24 @@ function isGenerationInfo(v: unknown): v is ShoppingGenerationInfo {
   return !!v && typeof v === 'object' && typeof (v as ShoppingGenerationInfo).weekStart === 'string' && Array.isArray((v as ShoppingGenerationInfo).pantry);
 }
 
+/**
+ * Informations de génération enregistrées (`shopping_lists.generation_info`) : le DTO
+ * ShoppingGenerationInfo, plus ce qui a été pris sur le placard (`pantryUse`, interne : consommé
+ * à la fin des courses, puis repas et ingrédients réputés pourvus).
+ */
+type StoredGenerationInfo = ShoppingGenerationInfo & { pantryUse?: PantryUse[] };
+
+function publicGenerationInfo(v: unknown): ShoppingGenerationInfo | null {
+  if (!isGenerationInfo(v)) return null;
+  const { pantryUse: _internal, ...info } = v as StoredGenerationInfo;
+  return info;
+}
+
+function storedPantryUse(v: unknown): PantryUse[] {
+  const uses = isGenerationInfo(v) ? (v as StoredGenerationInfo).pantryUse : undefined;
+  return Array.isArray(uses) ? uses.filter((u) => u && typeof u.pantryItemId === 'string' && Array.isArray(u.mealIds)) : [];
+}
+
 /** ShoppingListDetail d'une liste du foyer (404 sinon). */
 export async function getListDetail(db: Queryable, householdId: Uuid, listId: Uuid): Promise<ShoppingListDetail> {
   const list = await loadListRow(db, householdId, listId);
@@ -416,7 +442,7 @@ export async function getListDetail(db: Queryable, householdId: Uuid, listId: Uu
     checkedEstimatedCents: checkedEstimated,
     unpricedCount: unpriced,
     weekEstimatedCostCents: weekCost && weekCost.n > 0 ? Number(weekCost.total) : null,
-    lastGeneration: isGenerationInfo(list.generation_info) ? list.generation_info : null,
+    lastGeneration: publicGenerationInfo(list.generation_info),
   };
 }
 
@@ -660,8 +686,9 @@ export async function updateItem(db: Queryable, householdId: Uuid, itemId: Uuid,
       neededQty: Number(row.needed_qty),
       baseUnit: row.base_unit,
       displayUnit: null,
-      gramsPerPiece: effectiveGramsPerPiece(row.ingredient_key ? gramsPerPieceFor(row.ingredient_key) : null, product),
+      gramsPerPiece: menuGramsPerPiece(row.ingredient_key, product),
       pantryQty: null,
+      herbKey: isFreshHerbKey(row.ingredient_key) && row.base_unit === 'g' ? row.ingredient_key : null,
     }).packages;
   }
 
@@ -787,6 +814,51 @@ function lineToNewItem(line: ConsolidatedLine): NewItem {
   };
 }
 
+export const COMPLEMENT_NOTE = 'Complément de la ligne déjà cochée.';
+
+/**
+ * Régénération d'une ligne « menu » déjà cochée (même clé) :
+ *  - `update` : une seule ligne cochée qui suffit (au paquet près, ou à la tolérance près si le
+ *    produit a changé) : elle est mise à jour avec le nouveau besoin, comme avant ;
+ *  - `keep` : plusieurs lignes cochées (ligne + complément) qui suffisent : achats conservés tels quels ;
+ *  - `complement` : le besoin dépasse ce qui a été coché : les lignes cochées restent telles
+ *    quelles et le complément (non coché) est à acheter.
+ */
+type CheckedOutcome = { kind: 'update' } | { kind: 'keep'; covering: ItemRow[] } | { kind: 'complement'; covering: ItemRow[]; item: NewItem };
+
+function checkedOutcome(line: ConsolidatedLine, it: NewItem, match: ItemRow, others: ItemRow[]): CheckedOutcome {
+  const sameUnit = (r: ItemRow) => (r.base_unit ?? null) === (line.baseUnit ?? null);
+  const covering = [match, ...others.filter((r) => r.id !== match.id && sameUnit(r))];
+  const enough: CheckedOutcome = covering.length > 1 ? { kind: 'keep', covering } : { kind: 'update' };
+  if (line.neededQty == null || !sameUnit(match) || covering.some((r) => r.needed_qty == null)) return enough;
+  const covered = round(
+    covering.reduce((sum, r) => sum + Number(r.needed_qty), 0),
+    3,
+  );
+  const extra = round(line.neededQty - covered, 3);
+  if (!(extra > 0)) return enough;
+  const productId = line.product?.id ?? null;
+  const samePack = covering.every((r) => r.product_id === productId);
+  const coveredPackages = covering.reduce((sum, r) => sum + r.packages, 0);
+  if (samePack ? line.packages <= coveredPackages : extra <= line.neededQty * PANTRY_TOLERANCE) return enough;
+  const fin = finalizeLine({ ...line, neededQty: extra, pantryQty: null });
+  const packages = samePack ? Math.max(1, line.packages - coveredPackages) : fin.packages;
+  const price = linePrice(line.product, packages);
+  return {
+    kind: 'complement',
+    covering,
+    item: {
+      ...it,
+      neededQty: extra,
+      packages,
+      ...price,
+      needText: fin.needText,
+      quantityText: composeQuantityText(packagesText(packages, line.product, packFor(line.product, line.displayUnit, line.baseUnit)), fin.needText),
+      note: COMPLEMENT_NOTE,
+    },
+  };
+}
+
 async function updateMenuRow(db: Queryable, householdId: Uuid, rowId: Uuid, it: NewItem): Promise<void> {
   await db.exec(
     `UPDATE shopping_items SET product_id = $3, label = $4, ingredient_key = $5, needed_qty = $6, base_unit = $7, quantity_text = $8,
@@ -814,11 +886,71 @@ async function updateMenuRow(db: Queryable, householdId: Uuid, rowId: Uuid, it: 
   );
 }
 
+/** Repas et ingrédients déjà pourvus par une liste terminée (achetés, ou pris sur le placard). */
+interface Provided {
+  has(mealId: Uuid, ing: { ingredientKey: string; product?: ProductSummary | null }): boolean;
+}
+
+/**
+ * Ingrédients de repas à venir déjà pourvus par une liste terminée : ligne « menu » cochée de ce
+ * repas (même produit ou même clé), ou article du placard pris pour lui et consommé à la fin des
+ * courses. Les remettre sur la liste suivante ferait racheter ce qui vient d'être acheté.
+ */
+async function loadProvided(db: Queryable, householdId: Uuid, mealIds: Uuid[]): Promise<Provided> {
+  const keys = new Set<string>();
+  if (mealIds.length) {
+    const wanted = new Set(mealIds);
+    const add = (mealIds: Uuid[], productId: number | null, ingredientKeys: (string | null)[]) => {
+      for (const m of mealIds) {
+        if (!wanted.has(m)) continue;
+        if (productId != null) keys.add(`${m}|p:${productId}`);
+        for (const k of ingredientKeys) if (k) keys.add(`${m}|k:${k}`);
+      }
+    };
+    const [rows, lists] = await Promise.all([
+      db.many<{ product_id: number | null; ingredient_key: string | null; meal_ids: Uuid[] }>(
+        `SELECT i.product_id, i.ingredient_key, i.meal_ids FROM shopping_items i
+           JOIN shopping_lists l ON l.id = i.list_id AND l.household_id = i.household_id
+          WHERE i.household_id = $1 AND l.status = 'done' AND i.checked AND i.source = 'menu' AND i.meal_ids && $2::uuid[]`,
+        [householdId, mealIds],
+      ),
+      db.many<{ generation_info: unknown }>(
+        `SELECT generation_info FROM shopping_lists
+          WHERE household_id = $1 AND status = 'done' AND generation_info ? 'pantryUse' AND completed_at > now() - interval '90 days'`,
+        [householdId],
+      ),
+    ]);
+    for (const r of rows) add(r.meal_ids ?? [], r.product_id == null ? null : Number(r.product_id), [r.ingredient_key]);
+    for (const l of lists) for (const u of storedPantryUse(l.generation_info)) add(u.mealIds, u.productId ?? null, u.ingredientKeys ?? []);
+  }
+  return {
+    has: (mealId, ing) => (ing.product != null && keys.has(`${mealId}|p:${ing.product.id}`)) || keys.has(`${mealId}|k:${ing.ingredientKey}`),
+  };
+}
+
+/** Cumul des prises sur le placard (génération additive : anciennes + nouvelles). */
+function mergePantryUse(a: PantryUse[], b: PantryUse[]): PantryUse[] {
+  const byId = new Map<Uuid, PantryUse>();
+  for (const u of [...a, ...b]) {
+    const cur = byId.get(u.pantryItemId);
+    if (!cur) {
+      byId.set(u.pantryItemId, { ...u, mealIds: [...u.mealIds], ingredientKeys: [...(u.ingredientKeys ?? [])] });
+      continue;
+    }
+    cur.takenBase = cur.takenBase == null || u.takenBase == null ? null : round(cur.takenBase + u.takenBase, 3);
+    cur.mealIds = [...new Set([...cur.mealIds, ...u.mealIds])];
+    cur.ingredientKeys = [...new Set([...cur.ingredientKeys, ...(u.ingredientKeys ?? [])])];
+  }
+  return [...byId.values()];
+}
+
 /**
  * POST /shopping/lists/from-week/:start — liste active générée depuis le menu de la semaine :
  * repas prévus avec une recette (à venir, sauf includePastMeals), ingrédients à l'échelle des
  * portions, consolidés (consolidate.ts). Les lignes « menu » sont remplacées en conservant l'état
- * coché des lignes de même clé (les lignes cochées disparues du menu restent : déjà achetées) ;
+ * coché des lignes de même clé ; si le besoin dépasse ce qui est déjà coché, la ligne cochée reste
+ * telle quelle et un complément non coché est ajouté (checkedOutcome). Les lignes cochées
+ * disparues du menu restent (déjà achetées) ;
  * les lignes manuelles, récurrentes et « manque » ne sont pas touchées. Articles récurrents dus
  * ajoutés. Événement `list_generated`.
  */
@@ -840,14 +972,25 @@ export async function generateFromWeek(
     householdId,
     eligible.map((m) => ({ recipeId: (m.recipe as NonNullable<typeof m.recipe>).id, servings: m.servings })),
   );
-  const meals: ConsolidateMeal[] = eligible.map((m, i) => ({ mealId: m.id, date: m.date, slot: m.slot, title: m.title ?? m.recipe?.title ?? 'Repas', ingredients: scaled[i] ?? [] }));
+  // Déjà pourvu par une liste terminée (courses en deux fois, menu complété en cours de semaine) : pas racheté.
+  const provided = body.subtractPantry === false ? null : await loadProvided(db, householdId, eligible.map((m) => m.id));
+  const meals: ConsolidateMeal[] = eligible.map((m, i) => ({
+    mealId: m.id,
+    date: m.date,
+    slot: m.slot,
+    title: m.title ?? m.recipe?.title ?? 'Repas',
+    ingredients: (scaled[i] ?? []).filter((ing) => !provided?.has(m.id, ing)),
+  }));
   const pantry = body.subtractPantry === false ? null : await loadPantryStock(db, householdId, today);
   const result = consolidateShopping(meals, { pantry, includeStaples: body.includeStaples === true, includeOptional: body.includeOptional === true });
   const replace = body.replaceMenuItems !== false;
 
   const listId = await inTransaction(db, async (tx) => {
     const id = await getOrCreateActiveList(tx, householdId, today);
-    const list = await tx.one<{ id: Uuid; title: string }>('SELECT id, title FROM shopping_lists WHERE id = $1 AND household_id = $2 FOR UPDATE', [id, householdId]);
+    const list = await tx.one<{ id: Uuid; title: string; generation_info: unknown }>(
+      'SELECT id, title, generation_info FROM shopping_lists WHERE id = $1 AND household_id = $2 FOR UPDATE',
+      [id, householdId],
+    );
     const existing = await loadItems(tx, householdId, id, true);
     let position = existing.reduce((m, r) => Math.max(m, r.position), -1) + 1;
     const menuRows = existing.filter((r) => r.source === 'menu');
@@ -862,7 +1005,29 @@ export async function generateFromWeek(
           menuRows.find((r) => !used.has(r.id) && r.ingredient_key != null && line.ingredientKeys.includes(r.ingredient_key) && (r.base_unit ?? null) === (line.baseUnit ?? null));
         if (match) {
           used.add(match.id);
-          if (match.checked) keptChecked++;
+          if (match.checked) {
+            keptChecked++;
+            // Déjà dans le caddie : si le besoin augmente au-delà de ce qui a été pris, la ligne
+            // cochée reste telle quelle et le complément est ajouté (non coché) à côté.
+            const outcome = checkedOutcome(line, it, match, menuRows.filter((r) => !used.has(r.id) && r.checked && rowLineKey(r) === line.lineKey));
+            if (outcome.kind !== 'update') {
+              for (const r of outcome.covering) {
+                if (used.has(r.id)) continue;
+                used.add(r.id);
+                keptChecked++;
+              }
+              if (outcome.kind === 'complement') {
+                const previous = menuRows.find((r) => !used.has(r.id) && !r.checked && rowLineKey(r) === line.lineKey);
+                if (previous) {
+                  used.add(previous.id);
+                  await updateMenuRow(tx, householdId, previous.id, outcome.item);
+                } else {
+                  await insertItem(tx, householdId, id, outcome.item, position++);
+                }
+              }
+              continue;
+            }
+          }
           await updateMenuRow(tx, householdId, match.id, it);
           continue;
         }
@@ -971,10 +1136,12 @@ export async function generateFromWeek(
         .map((p) => ({ label: p.label, pantryLabel: p.pantryLabel, fully: p.fully })),
     };
     const title = AUTO_TITLE.test(list.title) ? weekListTitle(week.start_date) : list.title;
+    // Prises sur le placard (consommées à la fin des courses) : cumulées si la génération s'ajoute à la liste.
+    const stored: StoredGenerationInfo = { ...info, pantryUse: replace ? result.pantryUse : mergePantryUse(storedPantryUse(list.generation_info), result.pantryUse) };
     await tx.exec(
       `UPDATE shopping_lists SET week_id = $3, title = $4, generated_at = $5::timestamptz, generation_info = $6::jsonb, updated_at = now()
         WHERE id = $1 AND household_id = $2`,
-      [id, householdId, week.id, title, info.generatedAt, JSON.stringify(info)],
+      [id, householdId, week.id, title, info.generatedAt, JSON.stringify(stored)],
     );
     await logEvent(tx, {
       householdId,
@@ -1010,6 +1177,91 @@ export function pantryLocationFor(rayon: RayonCode, label: string): PantryLocati
   return 'placard';
 }
 
+/** Viandes et poissons frais rangés depuis les courses : DLC estimée à J+3 (comme un repas annulé). */
+const SHOPPING_FRESH_RAYONS: RayonCode[] = ['boucherie', 'poissonnerie'];
+export const SHOPPING_FRESH_DAYS = 3;
+
+function readableQuantity(qty: number, unit: BaseUnit): { quantity: number; unit: UnitCode } {
+  if (unit === 'g' && qty >= 1000) return { quantity: Math.min(100_000, round(qty / 1000, 3)), unit: 'kg' };
+  if (unit === 'ml' && qty >= 1000) return { quantity: Math.min(100_000, round(qty / 1000, 3)), unit: 'l' };
+  return { quantity: Math.min(100_000, round(qty, 3)), unit };
+}
+
+/**
+ * Reste d'une ligne « menu » après les repas prévus (paquets × contenance − besoin), en unité
+ * lisible ; null s'il ne reste rien (au plus la tolérance d'un paquet), ou si l'achat ou le besoin
+ * n'est pas chiffrable. Le besoin des repas est réputé consommé par ces repas : s'il allait au
+ * placard, il serait déduit de toutes les listes suivantes alors qu'il aura été mangé (un repas
+ * annulé y remet ses ingrédients, voir weeks/meals.ts).
+ */
+export function leftoverQuantity(
+  item: Pick<ItemRow, 'packages' | 'needed_qty' | 'base_unit' | 'ingredient_key'>,
+  product: ProductSummary | null,
+): { quantity: number; unit: UnitCode } | null {
+  if (item.needed_qty == null || !item.base_unit || !product?.packQty || !product.packUnit) return null;
+  const need = Number(item.needed_qty);
+  if (!Number.isFinite(need) || need < 0) return null;
+  const gpp = menuGramsPerPiece(item.ingredient_key, product);
+  const onePack = convertBase(product.packQty, product.packUnit, item.base_unit, gpp);
+  if (onePack == null || !(onePack > 0)) return null;
+  const left = item.packages * onePack - need;
+  if (left <= onePack * PANTRY_TOLERANCE + 1e-9) return null;
+  // Ce qui se compte : demi-unité inférieure ; grammes et millilitres arrondis.
+  const qty = item.base_unit === 'piece' ? Math.floor(left * 2 + 1e-9) / 2 : Math.floor(left + 1e-9);
+  return qty > 0 ? readableQuantity(qty, item.base_unit) : null;
+}
+
+/**
+ * Fin des courses : ce que la génération a pris sur le placard pour les repas de la liste est
+ * consommé (quantité diminuée, ou article « utilisé » s'il n'en reste rien) — sinon le même
+ * article couvrirait aussi les semaines suivantes. Renvoie le nombre d'articles passés « utilisé ».
+ */
+async function consumePantryUse(db: Queryable, householdId: Uuid, userId: Uuid | null, listId: Uuid, uses: PantryUse[], today: IsoDate): Promise<number> {
+  let used = 0;
+  for (const u of mergePantryUse([], uses)) {
+    const row = await db.maybeOne<{
+      id: Uuid;
+      label: string;
+      ingredient_key: string | null;
+      location: PantryLocation;
+      expiry_date: IsoDate | null;
+      product_id: number | null;
+      quantity: number | null;
+      quantity_base: number | null;
+    }>(
+      `SELECT id, label, ingredient_key, location, expiry_date, product_id, quantity, quantity_base FROM pantry_items
+        WHERE id = $1 AND household_id = $2 AND status = 'available' FOR UPDATE`,
+      [u.pantryItemId, householdId],
+    );
+    if (!row) continue;
+    const base = row.quantity_base == null ? null : Number(row.quantity_base);
+    const left = base == null || u.takenBase == null ? 0 : round(base - u.takenBase, 3);
+    if (base != null && left > base * PANTRY_TOLERANCE) {
+      const quantity = row.quantity == null ? null : round((Number(row.quantity) * left) / base, 3);
+      await db.exec('UPDATE pantry_items SET quantity_base = $3, quantity = $4, updated_at = now() WHERE id = $1 AND household_id = $2', [row.id, householdId, left, quantity]);
+      continue;
+    }
+    await db.exec(`UPDATE pantry_items SET status = 'used', consumed_at = now(), updated_at = now() WHERE id = $1 AND household_id = $2`, [row.id, householdId]);
+    await logEvent(db, {
+      householdId,
+      userId,
+      type: 'pantry_used',
+      payload: {
+        pantryItemId: row.id,
+        label: row.label,
+        ingredientKey: row.ingredient_key,
+        location: row.location,
+        expiryDate: row.expiry_date,
+        daysLeft: row.expiry_date ? daysBetween(today, row.expiry_date) : null,
+        productId: row.product_id,
+        listId,
+      },
+    });
+    used++;
+  }
+  return used;
+}
+
 /** Quantité achetée d'une ligne (paquets × contenance), en unité lisible ; null si inconnue. */
 export function purchasedQuantity(
   item: Pick<ItemRow, 'packages' | 'needed_qty' | 'base_unit'>,
@@ -1028,16 +1280,19 @@ export function purchasedQuantity(
     unit = 'piece';
   }
   if (qty == null || !unit || !(qty > 0)) return null;
-  if (unit === 'g' && qty >= 1000) return { quantity: Math.min(100_000, round(qty / 1000, 3)), unit: 'kg' };
-  if (unit === 'ml' && qty >= 1000) return { quantity: Math.min(100_000, round(qty / 1000, 3)), unit: 'l' };
-  return { quantity: Math.min(100_000, round(qty, 3)), unit };
+  return readableQuantity(qty, unit);
 }
 
 /**
  * POST /shopping/lists/:id/complete — liste terminée (`done`, `completed_at`) ; dépense créée si
- * `actualTotalCents` (rattachée à la semaine de la liste) ; articles alimentaires cochés au placard
- * si `moveToPantry` (`addedVia: 'shopping'`) ; non cochés reportés sur une nouvelle liste active si
- * `carryOverUnchecked`. Événement `list_completed`. La prochaine liste active est créée à la demande.
+ * `actualTotalCents` (rattachée à la semaine de la liste) ; si `moveToPantry`, placard tenu à jour :
+ * articles alimentaires cochés rangés (`addedVia: 'shopping'`) — achat complet pour les articles hors
+ * menu, seulement le reste après les repas prévus pour les lignes « menu » (leftoverQuantity), viandes
+ * et poissons avec une DLC estimée à J+3 — et ce que la génération a pris sur le placard pour ces
+ * repas consommé (consumePantryUse). Un repas annulé ensuite remet ses ingrédients au placard
+ * (weeks/meals.ts) ; une nouvelle génération ne remet pas sur la liste ce qui est déjà pourvu
+ * (loadProvided). Non cochés reportés sur une nouvelle liste active si `carryOverUnchecked`.
+ * Événement `list_completed`. La prochaine liste active est créée à la demande.
  */
 export async function completeList(
   db: Db,
@@ -1066,6 +1321,14 @@ export async function completeList(
     }
 
     let pantryItemsCreated = 0;
+    let pantryItemsUsed = 0;
+    const pantryUse = storedPantryUse(list.generation_info);
+    if (body.moveToPantry === true && pantryUse.length) {
+      pantryItemsUsed = await consumePantryUse(tx, householdId, userId, listId, pantryUse, today);
+    } else if (pantryUse.length) {
+      // Placard non tenu à jour pour ces courses : rien n'a été consommé, rien n'est réputé pourvu.
+      await tx.exec(`UPDATE shopping_lists SET generation_info = generation_info - 'pantryUse' WHERE id = $1 AND household_id = $2`, [listId, householdId]);
+    }
     if (body.moveToPantry === true) {
       const bought = items.filter((i) => i.checked && i.is_food);
       const products = await getProductSummaries(
@@ -1073,18 +1336,25 @@ export async function completeList(
         householdId,
         bought.map((i) => i.product_id).filter((x): x is number => x != null),
       );
-      const inputs: PantryItemInputParsed[] = bought.map((i) => {
+      const inputs: PantryItemInputParsed[] = [];
+      for (const i of bought) {
         const product = i.product_id != null ? (products.get(i.product_id) ?? null) : null;
-        const q = purchasedQuantity(i, product);
-        return {
+        // Ligne « menu » : ce qui est prévu pour les repas sera mangé, seul le reste va au placard.
+        const q = i.source === 'menu' ? leftoverQuantity(i, product) : purchasedQuantity(i, product);
+        if (i.source === 'menu' && !q) continue;
+        const rayon = rayonCode(i.rayon);
+        const fresh = SHOPPING_FRESH_RAYONS.includes(rayon);
+        inputs.push({
           label: i.label.slice(0, 120),
           productId: product?.id ?? null,
           quantity: q?.quantity ?? null,
           unit: q?.unit ?? null,
-          location: pantryLocationFor(rayonCode(i.rayon), i.label),
+          location: pantryLocationFor(rayon, i.label),
+          expiryDate: fresh ? addDays(today, SHOPPING_FRESH_DAYS) : null,
+          expiryKind: fresh ? 'dlc' : null,
           addedVia: 'shopping',
-        };
-      });
+        });
+      }
       for (let k = 0; k < inputs.length; k += 100) {
         const created = await createPantryItems(tx, householdId, userId, inputs.slice(k, k + 100), { defaultVia: 'shopping' });
         pantryItemsCreated += created.length;
@@ -1144,6 +1414,7 @@ export async function completeList(
         actualTotalCents: body.actualTotalCents ?? null,
         expenseId,
         pantryCount: pantryItemsCreated,
+        pantryUsedCount: pantryItemsUsed,
         carriedOver,
       },
     });

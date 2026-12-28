@@ -196,3 +196,58 @@ describe('interpretFallback', () => {
     expect(r.reply).toContain('Ajoute du lait');
   });
 });
+
+describe('annuler ou décaler un repas passé ou à venir', () => {
+  const PASSE = '20000000-0000-4000-8000-000000000001'; // jeudi 24 (passé, non coché)
+  const TARTE = '20000000-0000-4000-8000-000000000002'; // samedi 26 (passé)
+  const SOUPE2 = '20000000-0000-4000-8000-000000000003'; // ce soir
+  const LASAGNES2 = '20000000-0000-4000-8000-000000000004'; // mercredi 30
+  const POULET = '20000000-0000-4000-8000-000000000005'; // jeudi 31
+  const e2: FallbackEnv = {
+    ...env,
+    meals: [
+      { id: PASSE, date: '2026-12-24', slot: 'dinner', title: 'Gratin dauphinois', status: 'planned' },
+      { id: TARTE, date: '2026-12-26', slot: 'dinner', title: 'Tarte aux poireaux', status: 'planned' },
+      { id: SOUPE2, date: '2026-12-28', slot: 'dinner', title: 'Soupe de légumes', status: 'planned' },
+      { id: LASAGNES2, date: '2026-12-30', slot: 'dinner', title: 'Lasagnes', status: 'planned' },
+      { id: POULET, date: '2026-12-31', slot: 'dinner', title: 'Poulet rôti', status: 'planned' },
+    ],
+  };
+  const skip = (text: string) => only(run(text, e2), 'skip_meal');
+
+  it('« annule / on ne fera pas … jeudi » vise le repas à venir', () => {
+    for (const t of ['Annule le poulet de jeudi', 'On ne fera pas le poulet jeudi', 'On ne va pas faire le poulet jeudi', 'on zappe le repas de jeudi', 'Jeudi soir on ne fera pas le poulet', 'annule le poulet']) {
+      expect(skip(t), t).toMatchObject({ action: 'cancel', date: '2026-12-31', slot: 'dinner', mealId: POULET });
+    }
+    expect(skip('annule le repas de samedi soir')).toMatchObject({ date: '2027-01-02', mealId: null });
+    expect(skip('on saute le repas de mercredi')).toMatchObject({ date: '2026-12-30', mealId: LASAGNES2 });
+  });
+
+  it('« on n’a pas fait … » vise toujours le repas passé', () => {
+    expect(skip("on n'a pas fait le repas de jeudi")).toMatchObject({ date: '2026-12-24', mealId: PASSE });
+    expect(skip("on n'a pas fait le gratin")).toMatchObject({ date: '2026-12-24', mealId: PASSE });
+    expect(skip("on n'a pas eu le temps ce soir")).toMatchObject({ date: '2026-12-28', mealId: SOUPE2 });
+  });
+
+  it('« décale X de <jour A> à <jour B> » : repas d’origine et date cible', () => {
+    expect(skip('Décale les lasagnes de mercredi à vendredi')).toMatchObject({ action: 'postpone', mealId: LASAGNES2, targetDate: '2027-01-01', targetSlot: 'dinner' });
+    expect(skip('reporte le poulet de jeudi à samedi')).toMatchObject({ mealId: POULET, targetDate: '2027-01-02' });
+    expect(skip('décale le repas de jeudi à samedi')).toMatchObject({ date: '2026-12-31', mealId: POULET, targetDate: '2027-01-02' });
+    expect(skip('Jeudi on décale le poulet à samedi')).toMatchObject({ mealId: POULET, targetDate: '2027-01-02' });
+    expect(skip('Le poulet de jeudi, on le décale à samedi')).toMatchObject({ mealId: POULET, targetDate: '2027-01-02' });
+    expect(skip('décale le poulet à samedi à midi')).toMatchObject({ mealId: POULET, targetDate: '2027-01-02', targetSlot: 'lunch' });
+    // « demain » se compte depuis aujourd'hui, pas depuis le repas d'origine.
+    expect(skip('décale les lasagnes à demain midi')).toMatchObject({ mealId: LASAGNES2, targetDate: '2026-12-29', targetSlot: 'lunch' });
+    expect(skip('on ne fera pas le poulet jeudi, on le décale à samedi')).toMatchObject({ mealId: POULET, action: 'postpone', targetDate: '2027-01-02' });
+    expect(skip("on n'a pas fait la soupe ce soir, demain on la fera")).toMatchObject({ mealId: SOUPE2, action: 'postpone', targetDate: '2026-12-29' });
+  });
+
+  it('dates : année finale d’une période, « dans huit / quinze jours »', () => {
+    expect(only(run('Léa n’est pas là du 28 décembre au 3 janvier 2027'), 'set_absence')).toMatchObject({ startDate: '2026-12-28', endDate: '2027-01-03' });
+    expect(parseWhen('du 2 au 5 janvier 2027', '2026-12-28').range).toEqual({ start: '2027-01-02', end: '2027-01-05' });
+    expect(parseWhen('dans huit jours', '2026-12-28').dates).toEqual(['2027-01-04']);
+    expect(parseWhen('dans quinze jours', '2026-12-28').dates).toEqual(['2027-01-11']);
+    expect(parseWhen('dans 3 jours', '2026-12-28').dates).toEqual(['2026-12-31']);
+    expect(only(run('le yaourt périme dans huit jours'), 'add_pantry_items').items[0].expiryDate).toBe('2027-01-04');
+  });
+});
