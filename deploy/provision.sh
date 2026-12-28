@@ -752,8 +752,18 @@ acme_probe() {
   printf '%s' "${token}" > "${dir}/${token}"
   chmod 0644 "${dir}/${token}"
   relabel "${ACME_WEBROOT}/.well-known"
-  if [[ "$(curl -fsS --max-time 10 --resolve "${DOMAIN}:80:127.0.0.1" "http://${DOMAIN}/.well-known/acme-challenge/${token}" 2>/dev/null || true)" == "${token}" ]]; then
-    ok=0
+  # « systemctl reload nginx » est asynchrone : les anciens workers peuvent encore répondre
+  # quelques instants avec l'ancienne configuration. On réessaie pendant ~15 s.
+  local _try
+  for _try in $(seq 1 15); do
+    if [[ "$(curl -fsS --max-time 10 --resolve "${DOMAIN}:80:127.0.0.1" "http://${DOMAIN}/.well-known/acme-challenge/${token}" 2>/dev/null || true)" == "${token}" ]]; then
+      ok=0
+      break
+    fi
+    sleep 1
+  done
+  if (( ok != 0 )); then
+    warn "Sonde ACME : réponse de nginx pour ${DOMAIN} : $(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' --max-time 10 --resolve "${DOMAIN}:80:127.0.0.1" "http://${DOMAIN}/.well-known/acme-challenge/${token}" 2>&1 || true)"
   fi
   rm -f -- "${dir:?}/${token}"
   return "${ok}"
