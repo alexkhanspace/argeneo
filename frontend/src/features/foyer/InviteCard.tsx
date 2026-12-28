@@ -5,35 +5,11 @@ import type { HouseholdDto, UserDto } from '@shared/api-types';
 import { errorMessage } from '@/api/client';
 import { useRegenerateInvite } from '@/api/queries/household';
 import { Button, Card, CardDescription, CardHeader, CardTitle, useConfirm } from '@/components/ui';
+import { copyText } from '@/features/invites/share';
 
 /** Lien d'invitation (pré-remplit le code sur /bienvenue). */
 export function inviteLink(code: string): string {
   return `${window.location.origin}/bienvenue?code=${encodeURIComponent(code)}`;
-}
-
-async function copyText(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Repli ci-dessous (contexte non sécurisé, permission refusée).
-  }
-  try {
-    const area = document.createElement('textarea');
-    area.value = text;
-    area.setAttribute('readonly', '');
-    area.style.position = 'fixed';
-    area.style.opacity = '0';
-    document.body.appendChild(area);
-    area.select();
-    const ok = document.execCommand('copy');
-    area.remove();
-    return ok;
-  } catch {
-    return false;
-  }
 }
 
 function formatCode(code: string): string {
@@ -46,7 +22,11 @@ export interface InviteCardProps {
   className?: string;
 }
 
-/** Code d'invitation (propriétaire : copier, partager, régénérer ; membre : qui contacter). */
+/**
+ * « Faire rejoindre mon foyer » : code du foyer (propriétaire : copier, partager, régénérer ;
+ * membre : qui contacter). À ne pas confondre avec les invitations à créer SON foyer
+ * (features/invites, administrateur).
+ */
 export function InviteCard({ household, me, className }: InviteCardProps) {
   const regenerate = useRegenerateInvite();
   const confirm = useConfirm();
@@ -64,9 +44,9 @@ export function InviteCard({ household, me, className }: InviteCardProps) {
     return (
       <Card variant="soft" className={className}>
         <CardHeader>
-          <CardTitle icon={<Lock />}>Inviter un proche</CardTitle>
+          <CardTitle icon={<Lock />}>Faire rejoindre mon foyer</CardTitle>
           <CardDescription>
-            Seul le compte propriétaire du foyer{owner ? ` (${owner.displayName})` : ''} peut partager le code d’invitation.
+            Seul le compte propriétaire du foyer{owner ? ` (${owner.displayName})` : ''} peut partager le code qui permet de rejoindre «&nbsp;{household.name}&nbsp;».
           </CardDescription>
         </CardHeader>
       </Card>
@@ -89,7 +69,7 @@ export function InviteCard({ household, me, className }: InviteCardProps) {
     try {
       await navigator.share({
         title: 'Rejoindre notre foyer sur Kourses',
-        text: `Rejoins le foyer « ${household.name} » sur Kourses avec le code ${code} :`,
+        text: `Rejoins le foyer «\u00a0${household.name}\u00a0» sur Kourses avec le code ${code}\u00a0:`,
         url: inviteLink(code),
       });
     } catch (err) {
@@ -117,8 +97,10 @@ export function InviteCard({ household, me, className }: InviteCardProps) {
   return (
     <Card variant="tinted" tone="saffron" className={className}>
       <CardHeader>
-        <CardTitle icon="💌">Inviter un proche</CardTitle>
-        <CardDescription className="text-ink">Partagez ce code : il permet à un autre adulte de créer son compte et de rejoindre « {household.name} ».</CardDescription>
+        <CardTitle icon="🔑">Faire rejoindre mon foyer</CardTitle>
+        <CardDescription className="text-ink">
+          Partagez ce code avec un adulte du foyer (conjoint, ado…)&nbsp;: il crée son compte et partage avec vous les menus, la liste de courses et le budget de «&nbsp;{household.name}&nbsp;».
+        </CardDescription>
       </CardHeader>
       <div className="flex items-center justify-between gap-3 rounded-2xl border border-dashed border-saffron/70 bg-surface px-4 py-3">
         <span className="tabular min-w-0 truncate font-display text-[26px] font-semibold tracking-[0.12em] text-ink select-all" aria-label={`Code d’invitation : ${code.split('').join(' ')}`}>

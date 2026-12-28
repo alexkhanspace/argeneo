@@ -81,6 +81,8 @@ describe('historique — phrases françaises de chaque type d’événement', ()
       { type: 'memory_added', payload: { text: 'Léa ne mange pas de champignons' }, expected: 'Retenu : « Léa ne mange pas de champignons »' },
       { type: 'expense_added', payload: { amountCents: 8740, store: 'Leclerc', date: '2026-12-30' }, expected: 'Dépense de 87,40\u00a0€ chez Leclerc (ticket du 30 déc.)' },
       { type: 'catalog_imported', payload: { source: 'drive', rowsImported: 12900 }, expected: 'Catalogue drive importé : 12\u202f900 produits', userId: uid },
+      { type: 'invite_created', payload: { inviteeName: 'Camille Durand' }, expected: 'Invitation à créer son foyer envoyée à Camille' },
+      { type: 'invite_used', payload: { displayName: 'Camille', householdName: 'Les Camille' }, expected: 'Camille a créé son foyer «\u00a0Les Camille\u00a0» sur Kourses' },
     ];
     expect(new Set(cases.map((c) => c.type))).toEqual(new Set(EVENT_TYPES));
     for (const c of cases) await seedEvent(ctx.db, hid, { type: c.type, payload: c.payload, createdAt: AT, userId: c.userId ?? member.me.user.id });

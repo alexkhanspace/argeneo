@@ -27,6 +27,8 @@ export const EVENT_TYPES = [
   'memory_added',
   'expense_added',
   'catalog_imported',
+  'invite_created',
+  'invite_used',
 ] as const satisfies readonly EventType[];
 
 export const FACT_TEXT_MIN = 3;

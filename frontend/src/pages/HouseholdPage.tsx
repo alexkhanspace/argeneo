@@ -10,6 +10,7 @@ import { PersonAvatarStack } from '@/components/persons/PersonAvatar';
 import { Button, EmptyState, IconButton, PageHeader, Section, useConfirm } from '@/components/ui';
 import { BudgetCard } from '@/features/foyer/BudgetCard';
 import { InviteCard } from '@/features/foyer/InviteCard';
+import { InviteFamilyCard } from '@/features/invites/InviteFamilyCard';
 import { MembersCard } from '@/features/foyer/MembersCard';
 import { PersonCard } from '@/features/foyer/PersonCard';
 import { PersonEditorDialog } from '@/features/foyer/PersonEditorDialog';
@@ -21,7 +22,7 @@ interface EditorState {
   person: PersonDto | null;
 }
 
-/** Page « Foyer » : personnes, budget, invitation et comptes. */
+/** Page « Foyer » : personnes, budget, invitation et comptes (+ invitations à créer un foyer pour l'admin). */
 export default function HouseholdPage() {
   const me = useMe();
   const householdQuery = useHousehold();
@@ -176,6 +177,16 @@ export default function HouseholdPage() {
           <MembersCard household={household} me={user} />
         </div>
       </Section>
+
+      {user.isAdmin && (
+        <Section
+          title="Kourses pour vos proches"
+          icon="💌"
+          description="Réservé à l’administrateur de Kourses : chaque proche invité crée son propre foyer, séparé du vôtre."
+        >
+          <InviteFamilyCard inviterName={user.displayName} />
+        </Section>
+      )}
 
       <PersonEditorDialog
         open={editor.open}

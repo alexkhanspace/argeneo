@@ -7,6 +7,8 @@ export interface AuthContext {
   householdId: Uuid;
   role: 'owner' | 'member';
   displayName: string;
+  /** Administrateur de la plateforme (users.is_admin). */
+  isAdmin: boolean;
 }
 
 export interface SessionToken {
@@ -24,6 +26,8 @@ declare module 'fastify' {
     authenticate: (req: FastifyRequest, reply: FastifyReply) => Promise<void>;
     /** preHandler : exige le rôle owner (à chaîner après authenticate). */
     requireOwner: (req: FastifyRequest, reply: FastifyReply) => Promise<void>;
+    /** preHandler : exige l'administrateur de la plateforme (à chaîner après authenticate). */
+    requireAdmin: (req: FastifyRequest, reply: FastifyReply) => Promise<void>;
   }
   interface FastifyRequest {
     auth: AuthContext;

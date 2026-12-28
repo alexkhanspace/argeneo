@@ -1,10 +1,12 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
-import type { AuthStatus, MeResponse } from '@shared/api-types';
+import type { AuthStatus, InvitationCheckResponse, MeResponse } from '@shared/api-types';
 import { parse } from '../../lib/validate';
 import { badRequest, conflict, forbidden, unauthorized } from '../../lib/errors';
+import { logEvent } from '../../lib/events';
 import { hashPassword, verifyPassword } from '../../lib/password';
 import { getHouseholdDto, mapUser, newInviteCode } from '../household/service';
+import { checkInvitation, cleanHouseholdInviteCode, lockUsableInvite, markInviteUsed } from '../invites/service';
 import { getGemini } from '../../services/gemini';
 import type { SessionToken } from '../../types';
 
@@ -17,6 +19,11 @@ const RegisterSchema = z.object({
   displayName: z.string().trim().min(1, 'obligatoire').max(60),
   householdName: z.string().trim().min(1).max(80).optional(),
   inviteCode: z.string().trim().toUpperCase().optional(),
+  /** Invitation à créer son propre foyer (« abcd-efgh 23 » accepté) ; vide = absente. */
+  householdInviteCode: z
+    .string()
+    .optional()
+    .transform((v) => (v ? cleanHouseholdInviteCode(v) || undefined : undefined)),
 });
 
 const LoginSchema = z.object({
@@ -32,6 +39,7 @@ interface UserRow {
   role: 'owner' | 'member';
   password_hash: string;
   token_version: number;
+  is_admin: boolean;
 }
 
 async function setSession(app: FastifyInstance, reply: FastifyReply, user: UserRow) {
@@ -47,7 +55,19 @@ async function setSession(app: FastifyInstance, reply: FastifyReply, user: UserR
 }
 
 async function meResponse(app: FastifyInstance, user: UserRow): Promise<MeResponse> {
-  return { user: mapUser(user), household: await getHouseholdDto(app.db, user.household_id, user.role) };
+  return {
+    user: { ...mapUser(user), isAdmin: user.is_admin === true },
+    household: await getHouseholdDto(app.db, user.household_id, user.role),
+  };
+}
+
+/** Invitation consommée par une inscription (journalisée après la transaction). */
+interface UsedInvite {
+  id: string;
+  inviteeName: string | null;
+  inviterHouseholdId: string | null;
+  inviterId: string | null;
+  householdName: string;
 }
 
 /** Routes publiques d'authentification (préfixe /api/auth). */
@@ -59,8 +79,24 @@ export async function authPublicRoutes(app: FastifyInstance) {
     return { hasUsers: row.n > 0, geminiConfigured: getGemini().configured };
   });
 
+  // Vérification publique d'une invitation à créer un foyer (page /bienvenue?invitation=…).
+  app.get(
+    '/invitation/:code',
+    { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } },
+    async (req): Promise<InvitationCheckResponse> => {
+      const { code } = parse(z.object({ code: z.string().max(64) }), req.params);
+      return checkInvitation(app.db, code);
+    },
+  );
+
   app.post('/register', rateLimit, async (req, reply) => {
     const body = parse(RegisterSchema, req.body);
+    if (body.inviteCode && body.householdInviteCode) {
+      throw badRequest(
+        'Choisissez : rejoindre un foyer existant (code du foyer) ou créer votre propre foyer (invitation), pas les deux.',
+      );
+    }
+    let usedInvite: UsedInvite | null = null;
     const user = await app.db.tx(async (tx) => {
       // Verrou pour éviter deux « premiers comptes » simultanés.
       await tx.exec('SELECT pg_advisory_xact_lock(727275)');
@@ -69,18 +105,41 @@ export async function authPublicRoutes(app: FastifyInstance) {
       if (exists) throw conflict('Un compte existe déjà avec cette adresse e-mail.');
       const passwordHash = await hashPassword(body.password);
 
+      const createHousehold = async (name: string) =>
+        tx.one<{ id: string }>('INSERT INTO households (name, invite_code) VALUES ($1, $2) RETURNING id', [name, newInviteCode()]);
+
       if (n === 0) {
+        // Tout premier compte : il crée son foyer et devient administrateur de la plateforme.
         if (!body.householdName) throw badRequest('Donnez un nom à votre foyer.');
-        const h = await tx.one<{ id: string }>(
-          'INSERT INTO households (name, invite_code) VALUES ($1, $2) RETURNING id',
-          [body.householdName, newInviteCode()],
-        );
+        const h = await createHousehold(body.householdName);
         return tx.one<UserRow>(
-          `INSERT INTO users (household_id, email, display_name, password_hash, role)
-           VALUES ($1, $2, $3, $4, 'owner') RETURNING *`,
+          `INSERT INTO users (household_id, email, display_name, password_hash, role, is_admin)
+           VALUES ($1, $2, $3, $4, 'owner', true) RETURNING *`,
           [h.id, body.email, body.displayName, passwordHash],
         );
       }
+
+      if (body.householdInviteCode) {
+        // Invitation à créer son propre foyer : nouveau foyer séparé, compte owner (non admin).
+        if (!body.householdName) throw badRequest('Donnez un nom à votre foyer.');
+        const invite = await lockUsableInvite(tx, body.householdInviteCode);
+        const h = await createHousehold(body.householdName);
+        const created = await tx.one<UserRow>(
+          `INSERT INTO users (household_id, email, display_name, password_hash, role, is_admin)
+           VALUES ($1, $2, $3, $4, 'owner', false) RETURNING *`,
+          [h.id, body.email, body.displayName, passwordHash],
+        );
+        await markInviteUsed(tx, invite.id, created.id, h.id);
+        usedInvite = {
+          id: invite.id,
+          inviteeName: invite.invitee_name,
+          inviterHouseholdId: invite.inviter_household_id,
+          inviterId: invite.created_by,
+          householdName: body.householdName,
+        };
+        return created;
+      }
+
       if (!body.inviteCode) throw forbidden("Un code d'invitation est nécessaire pour rejoindre un foyer.");
       const h = await tx.maybeOne<{ id: string }>('SELECT id FROM households WHERE invite_code = $1', [body.inviteCode]);
       if (!h) throw forbidden("Code d'invitation invalide.");
@@ -90,6 +149,17 @@ export async function authPublicRoutes(app: FastifyInstance) {
         [h.id, body.email, body.displayName, passwordHash],
       );
     });
+    const invite = usedInvite as UsedInvite | null;
+    if (invite?.inviterHouseholdId) {
+      // Historique du foyer de l'administrateur (« Marie a créé son foyer « Les Dupont » »).
+      // Pas d'user_id : le nouveau compte appartient à un autre foyer.
+      await logEvent(app.db, {
+        householdId: invite.inviterHouseholdId,
+        userId: null,
+        type: 'invite_used',
+        payload: { inviteId: invite.id, inviteeName: invite.inviteeName, displayName: user.display_name, householdName: invite.householdName },
+      });
+    }
     await setSession(app, reply, user);
     reply.code(201);
     return meResponse(app, user);

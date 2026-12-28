@@ -1,6 +1,7 @@
 import { useState, type FormEvent, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { AlertCircle, ArrowRight, Home, KeyRound, Mail, Sparkles, UserRound } from 'lucide-react';
+import type { InvitationCheckResponse } from '@shared/api-types';
 import type { MeResponse } from '@shared/api-types';
 import { ApiError, errorMessage } from '@/api/client';
 import { useRegister } from '@/api/queries/auth';
@@ -10,6 +11,8 @@ import { LIMITS } from '../constants';
 import { PasswordInput } from '../PasswordInput';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+/** Longueur d'une invitation à créer son foyer (le code d'un foyer en fait 8). */
+const HOUSEHOLD_INVITE_CODE_LENGTH = 10;
 
 type AccountErrors = Partial<Record<'displayName' | 'email' | 'password' | 'householdName' | 'inviteCode', string>>;
 
@@ -91,17 +94,38 @@ function AccountFields({
 // Création du foyer (premier compte)
 // ---------------------------------------------------------------------------
 
+/** Invitation à créer son foyer (lien /bienvenue?invitation=CODE), vérifiée par le serveur. */
+export interface HouseholdInvitation extends Pick<InvitationCheckResponse, 'inviterName' | 'inviteeName'> {
+  code: string;
+}
+
 export interface CreateAccountStepProps {
   step: number;
   total: number;
   onDone: (me: MeResponse) => void;
   /** Un foyer existe déjà (création concurrente) : basculer sur « rejoindre ». */
   onSwitchToJoin: () => void;
+  /** Création du foyer sur invitation (sinon : tout premier compte du serveur). */
+  invitation?: HouseholdInvitation | null;
 }
 
-export function CreateAccountStep({ step, total, onDone, onSwitchToJoin }: CreateAccountStepProps) {
+/** Bandeau d'accueil d'un proche invité. */
+function InvitationBanner({ invitation }: { invitation: HouseholdInvitation }) {
+  return (
+    <div className="mb-6 flex items-center gap-3 rounded-2xl border border-saffron/45 bg-saffron-soft px-4 py-3 animate-pop-in" role="status">
+      <span className="inline-flex size-11 shrink-0 animate-float items-center justify-center rounded-full bg-surface text-2xl shadow-soft" aria-hidden="true">
+        💌
+      </span>
+      <p className="min-w-0 text-[15px] leading-snug text-ink">
+        <strong className="font-semibold">{invitation.inviterName ?? 'Un proche'}</strong> vous invite à créer votre foyer sur Kourses.
+      </p>
+    </div>
+  );
+}
+
+export function CreateAccountStep({ step, total, onDone, onSwitchToJoin, invitation }: CreateAccountStepProps) {
   const register = useRegister();
-  const [values, setValues] = useState({ displayName: '', email: '', password: '', householdName: '' });
+  const [values, setValues] = useState({ displayName: invitation?.inviteeName ?? '', email: '', password: '', householdName: '' });
   const [errors, setErrors] = useState<AccountErrors>({});
   const [formError, setFormError] = useState<ReactNode>(null);
 
@@ -127,11 +151,22 @@ export function CreateAccountStep({ step, total, onDone, onSwitchToJoin }: Creat
         email: values.email.trim(),
         password: values.password,
         householdName: values.householdName.trim(),
+        ...(invitation ? { householdInviteCode: invitation.code } : {}),
       });
       onDone(me);
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) setErrors({ email: err.message });
-      else if (err instanceof ApiError && err.status === 403) {
+      else if (invitation && err instanceof ApiError && err.status === 403) {
+        // Invitation devenue inutilisable entre-temps (utilisée, expirée, révoquée).
+        setFormError(
+          <>
+            {err.message}{' '}
+            <Link to="/connexion" className="font-bold underline underline-offset-2">
+              Se connecter
+            </Link>
+          </>,
+        );
+      } else if (err instanceof ApiError && err.status === 403) {
         setFormError(
           <>
             Un foyer a déjà été créé sur ce serveur. Demandez un code d’invitation à son propriétaire.{' '}
@@ -146,16 +181,32 @@ export function CreateAccountStep({ step, total, onDone, onSwitchToJoin }: Creat
 
   return (
     <AuthSplitLayout
-      top={<StepTop step={step} total={total} />}
-      panel={{
-        title: <>Bienvenue dans votre future cuisine sereine</>,
-        description: 'Quelques questions pour connaître la famille, et Kourses s’occupe des menus, des courses et du budget.',
-      }}
+      top={
+        <>
+          <StepTop step={step} total={total} />
+          {invitation && <InvitationBanner invitation={invitation} />}
+        </>
+      }
+      panel={
+        invitation
+          ? {
+              title: <>Votre foyer vous attend sur Kourses</>,
+              description: 'Vos menus, vos recettes et votre liste de courses, rien qu’à vous. Seuls les prix du catalogue Leclerc sont partagés.',
+            }
+          : {
+              title: <>Bienvenue dans votre future cuisine sereine</>,
+              description: 'Quelques questions pour connaître la famille, et Kourses s’occupe des menus, des courses et du budget.',
+            }
+      }
     >
       <h1 className="font-display text-[30px] leading-tight font-semibold tracking-[-0.02em] text-ink sm:text-[34px]">
-        Créons votre foyer <span aria-hidden="true">🏡</span>
+        {invitation ? 'Créez votre foyer' : 'Créons votre foyer'} <span aria-hidden="true">🏡</span>
       </h1>
-      <p className="mt-2 text-[15px] text-ink-soft">Vous serez le compte propriétaire : vous pourrez ensuite inviter vos proches.</p>
+      <p className="mt-2 text-[15px] text-ink-soft">
+        {invitation
+          ? 'Un foyer indépendant, dont vous serez le propriétaire : vous pourrez ensuite y inviter votre conjoint ou vos enfants.'
+          : 'Vous serez le compte propriétaire : vous pourrez ensuite inviter vos proches.'}
+      </p>
       <form onSubmit={(e) => void submit(e)} noValidate className="mt-7 flex flex-col gap-4">
         {formError && <FormAlert>{formError}</FormAlert>}
         <Field label="Nom du foyer" error={errors.householdName} hint="Il apparaîtra dans l’app et sur les invitations.">
@@ -170,9 +221,17 @@ export function CreateAccountStep({ step, total, onDone, onSwitchToJoin }: Creat
         </Field>
         <AccountFields values={values} errors={errors} onChange={onChange} />
         <Button type="submit" size="lg" fullWidth loading={register.isPending} rightIcon={<ArrowRight />} className="mt-2">
-          Créer le foyer
+          Créer mon foyer
         </Button>
       </form>
+      {invitation && (
+        <p className="mt-6 text-center text-sm text-ink-soft">
+          Vous avez déjà un compte&nbsp;?{' '}
+          <Link to="/connexion" className="font-semibold text-tomato-ink underline-offset-2 hover:underline">
+            Se connecter
+          </Link>
+        </p>
+      )}
     </AuthSplitLayout>
   );
 }
@@ -240,7 +299,22 @@ export function JoinStep({ step, total, initialCode, onDone }: JoinStepProps) {
       <p className="mt-2 text-[15px] text-ink-soft">Saisissez le code d’invitation qu’un proche vous a transmis, puis créez votre compte.</p>
       <form onSubmit={(e) => void submit(e)} noValidate className="mt-7 flex flex-col gap-4">
         {formError && <FormAlert>{formError}</FormAlert>}
-        <Field label="Code d’invitation" error={errors.inviteCode} hint={!errors.inviteCode ? 'Il figure dans la page Foyer du compte qui vous invite.' : undefined}>
+        <Field
+          label="Code d’invitation"
+          error={errors.inviteCode}
+          hint={
+            errors.inviteCode ? undefined : code.length === HOUSEHOLD_INVITE_CODE_LENGTH ? (
+              <>
+                Ce code à 10 caractères est une invitation à créer <em>votre propre</em> foyer.{' '}
+                <Link to={`/bienvenue?invitation=${encodeURIComponent(code)}`} className="font-semibold text-tomato-ink underline underline-offset-2">
+                  Ouvrir l’invitation
+                </Link>
+              </>
+            ) : (
+              'Il figure dans la page Foyer du compte qui vous invite.'
+            )
+          }
+        >
           <Input
             leftIcon={<KeyRound />}
             inputSize="lg"

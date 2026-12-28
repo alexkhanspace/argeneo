@@ -30,6 +30,7 @@ export default function CatalogPage() {
   const stats = useCatalogStats();
   const me = useMe();
   const priceSource = me.data?.household.priceSource ?? 'drive';
+  const isAdmin = me.data?.user.isAdmin === true;
   const browseRef = useRef<HTMLDivElement>(null);
   const [params, setParams] = useSearchParams();
   const rayon = (params.get('rayon') as RayonCode | null) ?? null;
@@ -61,9 +62,11 @@ export default function CatalogPage() {
               <Button leftIcon={<Search />} onClick={() => setQuickOpen(true)}>
                 Rechercher
               </Button>
-              <Button variant="outline" leftIcon={<UploadCloud />} onClick={() => scrollTo(IMPORT_ANCHOR)}>
-                Mettre à jour
-              </Button>
+              {isAdmin && (
+                <Button variant="outline" leftIcon={<UploadCloud />} onClick={() => scrollTo(IMPORT_ANCHOR)}>
+                  Mettre à jour
+                </Button>
+              )}
             </>
           )
         }
@@ -95,11 +98,17 @@ export default function CatalogPage() {
               stickers={['🥖', '🧀']}
               tone="saffron"
               title="Le catalogue est encore vide"
-              description="Importez l’export CSV du drive Leclerc de Belfort (et, si vous le souhaitez, celui du magasin) : Kourses en tire les prix, les contenances et les rayons pour chiffrer vos listes de courses."
+              description={
+                isAdmin
+                  ? 'Importez l’export Leclerc de Belfort (fichier Excel complet ou CSV) : Kourses en tire les prix, les promotions, les contenances et les rayons pour chiffrer vos listes de courses.'
+                  : 'Le catalogue Leclerc est géré par l’administrateur de Kourses. En attendant, vous pouvez ajouter vos propres produits et le pack de produits frais.'
+              }
               action={
-                <Button leftIcon={<UploadCloud />} onClick={() => scrollTo(IMPORT_ANCHOR)}>
-                  Importer un fichier
-                </Button>
+                isAdmin ? (
+                  <Button leftIcon={<UploadCloud />} onClick={() => scrollTo(IMPORT_ANCHOR)}>
+                    Importer un fichier
+                  </Button>
+                ) : undefined
               }
             />
           </Card>

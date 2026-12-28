@@ -54,7 +54,8 @@ export function AiStatusCard({ className }: AiStatusCardProps = {}) {
   const status = useAiStatus();
   const me = useMe();
   const check = useAiCheck();
-  const isOwner = me.data?.user.role === 'owner';
+  // La configuration de Gemini est commune au serveur : seul l'administrateur peut la tester.
+  const isOwner = me.data?.user.isAdmin === true;
 
   const runCheck = () => {
     check.mutate(undefined, {

@@ -13,7 +13,8 @@ export async function aiRoutes(app: FastifyInstance) {
   app.post(
     '/ai/check',
     {
-      preHandler: app.requireOwner,
+      // Configuration Gemini commune à tout le serveur : test réservé à l'administrateur.
+      preHandler: app.requireAdmin,
       config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
     },
     async (): Promise<AiStatus> => runAiCheck(),

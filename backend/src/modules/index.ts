@@ -11,6 +11,7 @@ import { shoppingRoutes } from './shopping/routes';
 import { pantryRoutes } from './pantry/routes';
 import { memoryRoutes } from './memory/routes';
 import { voiceRoutes } from './voice/routes';
+import { invitesRoutes } from './invites/routes';
 
 /**
  * Montage de tous les modules. Chaque module déclare ses chemins relativement à
@@ -35,6 +36,7 @@ export async function registerModules(app: FastifyInstance) {
       await priv.register(pantryRoutes);
       await priv.register(memoryRoutes);
       await priv.register(voiceRoutes);
+      await priv.register(invitesRoutes);
     },
     { prefix: '/api' },
   );

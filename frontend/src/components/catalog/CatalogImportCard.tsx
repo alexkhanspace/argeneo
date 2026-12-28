@@ -115,7 +115,8 @@ const importSession = {
 
 function ImportPanel() {
   const me = useMe();
-  const isOwner = me.data?.user.role === 'owner';
+  // Catalogue Leclerc global (partagé par tous les foyers) : import réservé à l'administrateur.
+  const isAdmin = me.data?.user.isAdmin === true;
   const imports = useCatalogImports();
   const upload = useImportCatalog();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -177,7 +178,7 @@ function ImportPanel() {
   const onDrop = (e: DragEvent<HTMLElement>) => {
     e.preventDefault();
     setDragging(false);
-    if (!isOwner || busy) return;
+    if (!isAdmin || busy) return;
     choose(e.dataTransfer.files?.[0]);
   };
 
@@ -214,7 +215,7 @@ function ImportPanel() {
         <h4 id="catalog-import-title" className="text-[15px] font-semibold text-ink">
           Importer un export Leclerc
         </h4>
-        {isOwner && (
+        {isAdmin && (
           <SegmentedControl<PriceSource | 'auto'>
             aria-label="Source du fichier"
             size="sm"
@@ -229,14 +230,14 @@ function ImportPanel() {
         )}
       </div>
 
-      {!isOwner && me.data && (
+      {!isAdmin && me.data && (
         <p className="flex items-start gap-2 rounded-2xl bg-surface-2 px-4 py-3 text-sm text-ink-soft">
           <Lock className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-          Seul le créateur du foyer peut importer un catalogue. Vous pouvez consulter son état et ajouter des produits frais.
+          Le catalogue Leclerc est géré par l’administrateur de Kourses. Vous pouvez ajouter vos propres produits et le pack de produits frais.
         </p>
       )}
 
-      {isOwner && (
+      {isAdmin && (
         <>
           <label
             onDragOver={(e) => {

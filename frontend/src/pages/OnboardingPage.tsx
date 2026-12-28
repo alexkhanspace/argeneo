@@ -6,13 +6,15 @@ import type { PersonDto } from '@shared/api-types';
 import { api, errorMessage } from '@/api/client';
 import { useAuthStatus, useMe } from '@/api/queries/auth';
 import { useHousehold, usePersons } from '@/api/queries/household';
+import { useInvitationCheck } from '@/api/queries/invites';
 import { qk } from '@/api/queryKeys';
 import { PageLoader } from '@/components/layout/PageLoader';
 import { Button, EmptyState, Skeleton } from '@/components/ui';
 import { SETTINGS_DEFAULTS } from '@/features/foyer/constants';
 import { centsToInput } from '@/features/foyer/money';
 import { draftFromPerson, emptyDraft, type PersonDraft } from '@/features/foyer/personDraft';
-import { CreateAccountStep, JoinStep } from '@/features/foyer/onboarding/AuthSteps';
+import { CreateAccountStep, JoinStep, type HouseholdInvitation } from '@/features/foyer/onboarding/AuthSteps';
+import { InvalidInvitationScreen, InvitationWhileSignedInScreen } from '@/features/foyer/onboarding/InvitationScreens';
 import { BudgetStep, type BudgetChoice } from '@/features/foyer/onboarding/BudgetStep';
 import { DoneStep } from '@/features/foyer/onboarding/DoneStep';
 import { HealthStep } from '@/features/foyer/onboarding/HealthStep';
@@ -79,8 +81,9 @@ function StepSkeleton() {
 }
 
 /**
- * Page « Bienvenue » (/bienvenue) : création du foyer (premier compte) en six étapes, ou
- * inscription avec un code d'invitation. Un compte déjà configuré est renvoyé vers l'accueil.
+ * Page « Bienvenue » (/bienvenue) : création du foyer (premier compte, ou proche invité par
+ * l'administrateur avec ?invitation=CODE) en six étapes, ou inscription dans un foyer existant
+ * avec son code (?code=…). Un compte déjà configuré est renvoyé vers l'accueil.
  */
 export default function OnboardingPage() {
   const status = useAuthStatus();
@@ -90,7 +93,12 @@ export default function OnboardingPage() {
   const household = useHousehold({ enabled: loggedIn });
   const qc = useQueryClient();
   const navigate = useNavigate();
-  const [params] = useSearchParams();
+  const [params, setParams] = useSearchParams();
+  const invitationCode = (params.get('invitation') ?? '').trim();
+  // Vérifiée seulement hors session (une session ouverte affiche un écran dédié).
+  const invitationCheck = useInvitationCheck(!me.isLoading && !me.data ? invitationCode : null);
+  /** Invitation acceptée pour ce parcours (conservée après le retrait du paramètre d'URL). */
+  const [invitation, setInvitation] = useState<HouseholdInvitation | null>(null);
   const [flow, setFlow] = useState<Flow | null>(null);
   const [dir, setDir] = useState<1 | -1>(1);
   const [redirectHome, setRedirectHome] = useState(false);
@@ -99,10 +107,11 @@ export default function OnboardingPage() {
   const [budget, setBudget] = useState<BudgetChoice | null>(null);
   const userId = me.data?.user.id;
 
-  // Décision initiale (une seule fois) : reprise, accueil, inscription ou création.
+  // Décision initiale (une seule fois) : reprise, accueil, inscription, invitation ou création.
   useEffect(() => {
     if (flow || redirectHome || me.isLoading) return;
     if (me.data) {
+      if (invitationCode) return; // écran « session déjà ouverte »
       if (!persons.isSuccess) return;
       const stored = readStored(me.data.user.id);
       if (stored) setFlow(stored);
@@ -111,8 +120,19 @@ export default function OnboardingPage() {
       return;
     }
     if (!status.data) return;
-    setFlow(status.data.hasUsers ? { mode: 'join', step: 'join' } : { mode: 'create', step: 'account' });
-  }, [flow, redirectHome, me.isLoading, me.data, persons.isSuccess, persons.data, status.data]);
+    if (!status.data.hasUsers) {
+      setFlow({ mode: 'create', step: 'account' });
+      return;
+    }
+    if (invitationCode) {
+      const check = invitationCheck.data;
+      if (!check?.valid) return; // vérification en cours, ou écran d'invitation inutilisable
+      setInvitation({ code: invitationCode, inviterName: check.inviterName, inviteeName: check.inviteeName });
+      setFlow({ mode: 'create', step: 'account' });
+      return;
+    }
+    setFlow({ mode: 'join', step: 'join' });
+  }, [flow, redirectHome, me.isLoading, me.data, persons.isSuccess, persons.data, status.data, invitationCode, invitationCheck.data]);
 
   // Brouillons des personnes : depuis le serveur (reprise) ou deux cartes vides.
   useEffect(() => {
@@ -159,6 +179,22 @@ export default function OnboardingPage() {
   if (redirectHome) return <Navigate to="/" replace />;
 
   if (!flow) {
+    if (me.data && invitationCode) return <InvitationWhileSignedInScreen me={me.data} />;
+    if (!me.data && invitationCode && status.data?.hasUsers) {
+      if (invitationCheck.data && !invitationCheck.data.valid) return <InvalidInvitationScreen check={invitationCheck.data} />;
+      if (invitationCheck.isError) {
+        return (
+          <div className="flex min-h-dvh items-center justify-center bg-canvas px-4">
+            <EmptyState
+              emoji="🔌"
+              title="Vérification de l’invitation impossible"
+              description={errorMessage(invitationCheck.error)}
+              action={<Button onClick={() => void invitationCheck.refetch()}>Réessayer</Button>}
+            />
+          </div>
+        );
+      }
+    }
     if (!me.data && status.isError) {
       return (
         <div className="flex min-h-dvh items-center justify-center bg-canvas px-4">
@@ -178,7 +214,7 @@ export default function OnboardingPage() {
         </div>
       );
     }
-    return <PageLoader label="Préparation de l’accueil…" />;
+    return <PageLoader label={invitationCode && !me.data ? 'Vérification de l’invitation…' : 'Préparation de l’accueil…'} />;
   }
 
   const steps = stepsFor(flow);
@@ -190,7 +226,21 @@ export default function OnboardingPage() {
       <CreateAccountStep
         step={position}
         total={total}
-        onDone={() => goTo('people')}
+        invitation={invitation}
+        onDone={() => {
+          // Invitation consommée : on retire le code de l'adresse (rechargement, historique).
+          if (params.has('invitation')) {
+            setParams(
+              (p) => {
+                const next = new URLSearchParams(p);
+                next.delete('invitation');
+                return next;
+              },
+              { replace: true },
+            );
+          }
+          goTo('people');
+        }}
         onSwitchToJoin={() => {
           void qc.invalidateQueries({ queryKey: qk.authStatus() });
           setFlow({ mode: 'join', step: 'join' });

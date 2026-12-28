@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
-import { AlertCircle, ArrowRight, KeyRound, Lock, Mail } from 'lucide-react';
+import { AlertCircle, ArrowRight, ChevronDown, KeyRound, Link2, Lock, Mail } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import type { PersonDto } from '@shared/api-types';
 import { api, ApiError, errorMessage } from '@/api/client';
@@ -8,6 +8,7 @@ import { qk } from '@/api/queryKeys';
 import { useAuthStatus, useLogin, useMe } from '@/api/queries/auth';
 import { PageLoader } from '@/components/layout/PageLoader';
 import { Button, Divider, Field, Input } from '@/components/ui';
+import { cn } from '@/lib/cn';
 import { AuthSplitLayout } from '@/features/foyer/AuthSplitLayout';
 import { PasswordInput } from '@/features/foyer/PasswordInput';
 
@@ -18,6 +19,77 @@ function safeTarget(from: unknown): string {
   if (typeof from !== 'string' || !from.startsWith('/') || from.startsWith('//')) return '/';
   if (from.startsWith('/connexion') || from.startsWith('/bienvenue')) return '/';
   return from;
+}
+
+/**
+ * Code d'une invitation à créer son foyer, depuis le lien collé (…/bienvenue?invitation=CODE)
+ * ou le code seul (10 caractères, séparateurs ignorés). null si rien de reconnaissable.
+ */
+function invitationCodeFrom(text: string): string | null {
+  const fromLink = /[?&]invitation=([A-Za-z0-9-]+)/.exec(text)?.[1];
+  const code = (fromLink ?? text).toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return /^[A-HJ-NP-Z2-9]{10}$/.test(code) ? code : null;
+}
+
+/** « J'ai reçu une invitation » : rappel d'ouvrir le lien reçu, ou de le coller ici. */
+function ReceivedInvitation() {
+  const navigate = useNavigate();
+  const [open, setOpen] = useState(false);
+  const [value, setValue] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    const code = invitationCodeFrom(value.trim());
+    if (!code) {
+      setError('Collez le lien complet reçu (il contient « invitation= ») ou le code de 10 caractères.');
+      return;
+    }
+    navigate(`/bienvenue?invitation=${code}`);
+  };
+  return (
+    <div className="mt-3 rounded-3xl border border-line/70 bg-surface-2/60">
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls="received-invitation"
+        onClick={() => setOpen((v) => !v)}
+        className="flex min-h-12 w-full items-center gap-3 rounded-3xl px-4 py-3 text-left text-[15px] font-semibold text-ink"
+      >
+        <span aria-hidden="true" className="text-lg leading-none">
+          💌
+        </span>
+        <span className="flex-1">J’ai reçu une invitation</span>
+        <ChevronDown className={cn('size-5 shrink-0 text-ink-faint transition-transform duration-200', open && 'rotate-180')} aria-hidden="true" />
+      </button>
+      {open && (
+        <div id="received-invitation" className="px-4 pb-4 animate-pop-in">
+          <p className="text-sm leading-relaxed text-ink-soft">
+            Ouvrez simplement le <strong className="font-semibold text-ink">lien reçu</strong> par SMS, WhatsApp ou e-mail (il contient «&nbsp;bienvenue?invitation=&nbsp;»)&nbsp;: il
+            vous guide pour créer votre foyer. Le lien ne s’ouvre pas&nbsp;? Collez-le ici.
+          </p>
+          <form onSubmit={submit} noValidate className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-start">
+            <Field label="Lien ou code d’invitation" error={error} className="flex-1 [&_label]:sr-only">
+              <Input
+                leftIcon={<Link2 />}
+                placeholder="Lien ou code reçu"
+                autoCapitalize="none"
+                autoComplete="off"
+                spellCheck={false}
+                value={value}
+                onChange={(e) => {
+                  setValue(e.target.value);
+                  setError(null);
+                }}
+              />
+            </Field>
+            <Button type="submit" variant="outline" rightIcon={<ArrowRight />} className="sm:mt-0.5">
+              Continuer
+            </Button>
+          </form>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function loginErrorMessage(err: unknown): string {
@@ -140,10 +212,12 @@ export default function LoginPage() {
         </span>
         <span className="min-w-0 flex-1">
           <span className="block text-[15px] font-semibold text-ink">Rejoindre un foyer avec un code</span>
-          <span className="mt-0.5 block text-[13px] text-ink-soft">Un proche vous a invité ? Créez votre compte en deux minutes.</span>
+          <span className="mt-0.5 block text-[13px] text-ink-soft">On vous a donné le code de son foyer&nbsp;? Créez votre compte pour le partager.</span>
         </span>
         <ArrowRight className="size-5 shrink-0 text-ink-faint transition-transform group-hover:translate-x-0.5" aria-hidden="true" />
       </Link>
+
+      <ReceivedInvitation />
 
       <p className="mt-8 flex items-center justify-center gap-1.5 text-center text-xs text-ink-soft">
         <Lock className="size-3.5" aria-hidden="true" />
