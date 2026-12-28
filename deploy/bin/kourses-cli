@@ -56,7 +56,7 @@ load_env_file "${ENV_FILE}"
 if [[ -f "${RELEASE_ENV}" ]]; then load_env_file "${RELEASE_ENV}"; fi
 
 work="$(mktemp -d /var/tmp/kourses-cli.XXXXXX)"
-# shellcheck disable=SC2317  # appelée par le trap EXIT
+# shellcheck disable=SC2317,SC2329  # appelée par le trap EXIT
 cleanup() { rm -rf -- "${work}"; }
 trap cleanup EXIT
 chown "${APP_USER}:${APP_USER}" "${work}"

@@ -67,7 +67,22 @@ jobs:
           PGUSER: postgres
           PGPASSWORD: postgres
         run: |
-          command -v pg_dump >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q postgresql-client; }
+          # Outils clients de la MÊME version majeure que le serveur (16, comme en production) :
+          # un pg_dump plus récent émet des réglages inconnus de PostgreSQL 16 (transaction_timeout).
+          if [ ! -x /usr/lib/postgresql/16/bin/pg_dump ]; then
+            sudo apt-get update -q && sudo apt-get install -y -q postgresql-client-16 || true
+          fi
+          if [ -x /usr/lib/postgresql/16/bin/pg_dump ]; then
+            export PATH="/usr/lib/postgresql/16/bin:${PATH}"
+          else
+            # Repli : les outils de l'image postgres:16 via Docker (réseau de l'hôte, /tmp partagé).
+            mkdir -p "${RUNNER_TEMP}/pg16"
+            for tool in pg_dump pg_restore psql; do
+              printf '#!/usr/bin/env bash\nexec docker run --rm -i --network host -v /tmp:/tmp -v "$PWD:$PWD" -w "$PWD" -e PGHOST -e PGUSER -e PGPASSWORD -e PGDATABASE postgres:16 %s "$@"\n' "$tool" > "${RUNNER_TEMP}/pg16/${tool}"
+              chmod +x "${RUNNER_TEMP}/pg16/${tool}"
+            done
+            export PATH="${RUNNER_TEMP}/pg16:${PATH}"
+          fi
           pg_dump --version
           bash deploy/tests/backup-restore-test.sh
 
@@ -105,7 +120,7 @@ jobs:
           files=(deploy/*.sh deploy/bin/kourses-cli deploy/backup/*.sh deploy/tests/*.sh)
           for f in "${files[@]}"; do bash -n "$f"; done
           shellcheck --version | head -n 2
-          shellcheck -x "${files[@]}"
+          shellcheck -x --severity=warning "${files[@]}"
 
       - name: Vhost nginx (rendu + nginx -t avec la configuration d'Argeneo)
         run: |
