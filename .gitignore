@@ -1,0 +1,19 @@
+node_modules/
+dist/
+coverage/
+*.log
+.env
+.env.*
+!.env.example
+backend/media/
+backend/.media-test-*/
+frontend/dev-dist/
+*.tsbuildinfo
+.DS_Store
+# Les exports Leclerc ne sont JAMAIS commités (données internes, volumineuses).
+*.csv
+!backend/test/fixtures/*.csv
+*.zip
+playwright-report/
+test-results/
+e2e/screenshots/
