@@ -74,6 +74,39 @@ export const commands: Record<string, Command> = {
         console.log(`Gemini sonde « ${p.name} » : avertissement — ${e.msg} ${String(e.obj.detail ?? '').slice(0, 220)}`);
       }
     }
+    // Diagnostic : quel élément du schéma du menu Vertex AI refuse-t-il (format strict « json ») ?
+    if (!args.includes('--bisect')) return;
+    const variants: [string, (s: unknown) => unknown][] = [
+      ['sans format', (x) => stripKeys(x, ['format'])],
+      ['sans longueurs', (x) => stripKeys(x, ['maxLength', 'maxItems', 'minItems'])],
+      ['sans bornes', (x) => stripKeys(x, ['minimum', 'maximum'])],
+      ['sans null', (x) => dropNullTypes(x)],
+      ['sans descriptions', (x) => stripKeys(x, ['description'])],
+      ['sans enum', (x) => stripKeys(x, ['enum'])],
+    ];
+    const week = weekResponseSchema(true);
+    let cumulative: unknown = week;
+    for (const [i, [name, fn]] of variants.entries()) {
+      for (const [kind, schema] of [
+        ['seul', fn(week)],
+        ['cumulé', (cumulative = fn(cumulative))],
+      ] as const) {
+        events.length = 0;
+        try {
+          await probeClient.generateJson({
+            label: `probe.${i}.${kind}`,
+            system: probes[0].system,
+            parts: probes[0].parts,
+            schema: schema as never,
+            deadlineMs: 45_000,
+          });
+          const ok = events.find((e) => e.msg.includes('réponse reçue'));
+          console.log(`Gemini diagnostic « ${name} » (${kind}) : format ${String(ok?.obj.schemaMode ?? '?')}`);
+        } catch (err) {
+          console.log(`Gemini diagnostic « ${name} » (${kind}) : ÉCHEC ${String((err as Error).message).slice(0, 120)}`);
+        }
+      }
+    }
   },
   async migrate(_args, { db }) {
     const applied = await runMigrations(db, console.log);
@@ -169,6 +202,36 @@ async function main() {
 }
 
 const NO_DB_COMMANDS = new Set(['ai-check']);
+
+/** Copie d'un schéma JSON sans certains mots-clés (diagnostic). */
+function stripKeys(x: unknown, keys: string[]): unknown {
+  if (Array.isArray(x)) return x.map((v) => stripKeys(v, keys));
+  if (!x || typeof x !== 'object') return x;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(x)) {
+    // Les noms de propriétés (sous « properties ») ne sont pas des mots-clés.
+    if (keys.includes(k) && typeof v !== 'object') continue;
+    if (keys.includes(k) && k !== 'properties' && Array.isArray(v)) continue;
+    out[k] = k === 'properties' && v && typeof v === 'object'
+      ? Object.fromEntries(Object.entries(v).map(([pk, pv]) => [pk, stripKeys(pv, keys)]))
+      : stripKeys(v, keys);
+  }
+  return out;
+}
+
+/** Copie d'un schéma JSON où « type: [X, "null"] » devient « type: X » (diagnostic). */
+function dropNullTypes(x: unknown): unknown {
+  if (Array.isArray(x)) return x.map(dropNullTypes);
+  if (!x || typeof x !== 'object') return x;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(x)) {
+    if (k === 'type' && Array.isArray(v)) {
+      const t = v.filter((y) => y !== 'null');
+      out[k] = t.length === 1 ? t[0] : t;
+    } else out[k] = dropNullTypes(v);
+  }
+  return out;
+}
 
 main().catch((err) => {
   console.error(err);

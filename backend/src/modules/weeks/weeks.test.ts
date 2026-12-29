@@ -595,7 +595,10 @@ describe('changer un plat (swap)', () => {
   it('plus rapide : 2 à 3 recettes compatibles plus rapides', async () => {
     setGemini(unconfigured());
     const w = await week(W(2));
-    const target = allMeals(w).find((m) => (m.recipe?.totalMinutes ?? 0) >= 50 && m.presentPersonIds.includes(lea.id)) as MealDto;
+    // Le plat le plus long où Léa mange : plusieurs recettes compatibles sont plus rapides.
+    const target = allMeals(w)
+      .filter((m) => (m.recipe?.totalMinutes ?? 0) >= 50 && m.presentPersonIds.includes(lea.id))
+      .sort((a, b) => (b.recipe?.totalMinutes ?? 0) - (a.recipe?.totalMinutes ?? 0))[0] as MealDto;
     expect(target).toBeTruthy();
     await owner.patch(`/api/meals/${target.id}`, { locked: false });
     const res = await owner.post(`/api/meals/${target.id}/swap`, { mode: 'faster' });

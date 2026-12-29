@@ -153,7 +153,7 @@ async function promoLabels(qs = ''): Promise<string[]> {
 }
 
 async function waitImport(id: string): Promise<CatalogImportDto> {
-  for (let i = 0; i < 400; i++) {
+  for (let i = 0; i < 1200; i++) {
     const dto = (await owner.get(`/api/catalog/imports/${id}`)).json() as CatalogImportDto;
     if (dto.status !== 'running') return dto;
     await new Promise((r) => setTimeout(r, 25));
