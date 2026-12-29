@@ -701,7 +701,13 @@ export class RestGeminiClient implements GeminiClient {
           this.log.warn({ label: call.label, model: call.model, detail: this.redact(truncate(message, 300)) }, 'gemini : thinkingConfig refusé, repli sans');
           continue;
         }
-        const schemaRejected = err instanceof GeminiApiError && err.info.status === 400 && err.reason === 'bad_request' && /schema/i.test(message);
+        // Schéma refusé : message explicite (« schema ») ou 400 générique de Vertex AI (« Request contains
+        // an invalid argument. ») sans autre cause identifiable (média, taille de la demande).
+        const schemaRejected =
+          err instanceof GeminiApiError &&
+          err.info.status === 400 &&
+          err.reason === 'bad_request' &&
+          (/schema/i.test(message) || !/token|mime|inline_?data|audio|file|image|too (large|long)|exceeds/i.test(message));
         if (!schemaRejected || mode === 'none') throw err;
         const next = SCHEMA_MODES[SCHEMA_MODES.indexOf(mode) + 1];
         const scope = isUnknownField(message, mode) ? 'modèle' : 'label';

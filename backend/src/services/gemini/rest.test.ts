@@ -239,6 +239,31 @@ describe('generateJson — replis de schéma', () => {
     expect(calls[2].body.generationConfig.thinkingConfig).toBeUndefined();
   });
 
+  it('Vertex AI : 400 générique « invalid argument » → repli de schéma (mémorisé pour le label)', async () => {
+    const { fetchImpl, calls } = fakeFetch([
+      apiError(400, 'Request contains an invalid argument.', 'INVALID_ARGUMENT'),
+      textReply('{"name":"Pot-au-feu","servings":6}'),
+      textReply('{"name":"Blanquette","servings":6}'),
+      textReply('{"name":"Ratatouille","servings":4}'),
+    ]);
+    const { client } = makeClient(fetchImpl);
+    expect(await client.generateJson({ label: 'week.generate', parts: 'Menu', schema: RecipeSchema, validate: Recipe.parse })).toEqual({ name: 'Pot-au-feu', servings: 6 });
+    expect(calls[0].body.generationConfig.responseJsonSchema).toBeDefined();
+    expect(calls[1].body.generationConfig.responseJsonSchema).toBeUndefined();
+    expect(calls[1].body.generationConfig.responseSchema).toBeDefined();
+    await client.generateJson({ label: 'week.generate', parts: 'Menu', schema: RecipeSchema });
+    expect(calls[2].body.generationConfig.responseSchema).toBeDefined();
+    await client.generateJson({ label: 'recipe.parse', parts: 'Recette', schema: RecipeSchema });
+    expect(calls[3].body.generationConfig.responseJsonSchema).toBeDefined();
+  });
+
+  it('400 lié au média (mime) : pas de repli de schéma', async () => {
+    const { fetchImpl, calls } = fakeFetch([apiError(400, 'Unsupported MIME type: audio/x-foo', 'INVALID_ARGUMENT')]);
+    const { client } = makeClient(fetchImpl);
+    await expect(client.generateJson({ label: 'recipe.parse', parts: 'Recette', schema: RecipeSchema })).rejects.toThrow();
+    expect(calls).toHaveLength(1);
+  });
+
   it('se replie en dernier recours sans schéma (décrit dans le prompt)', async () => {
     const { fetchImpl, calls } = fakeFetch([
       apiError(400, 'Invalid JSON payload received. Unknown name "responseJsonSchema" at \'generation_config\': Cannot find field.', 'INVALID_ARGUMENT'),
@@ -270,7 +295,7 @@ describe('generateJson — replis de schéma', () => {
   });
 
   it("ne confond pas une erreur 400 sans rapport avec le schéma avec un refus de schéma", async () => {
-    const { fetchImpl, calls } = fakeFetch([apiError(400, 'Request contains an invalid argument.', 'INVALID_ARGUMENT')]);
+    const { fetchImpl, calls } = fakeFetch([apiError(400, 'The input token count (2000000) exceeds the maximum number of tokens allowed (1048576).', 'INVALID_ARGUMENT')]);
     const { client } = makeClient(fetchImpl);
     await expectGeminiError(client.generateJson({ label: 'x', parts: 'p', schema: RecipeSchema }), 'bad_request', /rejeté la demande/);
     expect(calls).toHaveLength(1);

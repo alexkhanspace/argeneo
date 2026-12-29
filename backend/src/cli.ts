@@ -10,6 +10,8 @@ import { createDb } from './db/pool';
 import { runMigrations } from './db/migrate';
 import { bootstrapGemini } from './services/gemini/bootstrap';
 import { silentGeminiLogger } from './services/gemini/rest';
+import { weekResponseSchema } from './modules/weeks/prompts';
+import { recipeDraftJsonSchema } from './modules/recipes/draft';
 import { importCatalogFile } from './modules/catalog/import';
 import { getActivePromoCounts } from './modules/catalog/service';
 
@@ -17,7 +19,7 @@ type Command = (args: string[], ctx: { db: ReturnType<typeof createDb> }) => Pro
 
 export const commands: Record<string, Command> = {
   /** Vérifie l'accès à Gemini (clé API ou Vertex AI) ; n'affiche aucun secret. */
-  async 'ai-check'() {
+  async 'ai-check'(args) {
     const config = loadConfig();
     const client = bootstrapGemini(config, silentGeminiLogger);
     const mode = config.geminiApiKey ? 'clé API' : config.geminiVertex ? `Vertex AI (${config.geminiVertex.location})` : 'non configuré';
@@ -27,6 +29,51 @@ export const commands: Record<string, Command> = {
     }
     const res = await client.check();
     console.log(`Gemini [${mode}, modèle ${client.model}] : ${res.ok ? 'OK' : 'ÉCHEC'} — ${res.message}`);
+    if (!res.ok || !args.includes('--probe')) return;
+    // Sondes avec données fictives : formats de réponse du menu et des recettes (replis de schéma).
+    const events: { level: string; obj: Record<string, unknown>; msg: string }[] = [];
+    const capture = {
+      debug: () => {},
+      info: (obj: Record<string, unknown>, msg: string) => events.push({ level: 'info', obj, msg }),
+      warn: (obj: Record<string, unknown>, msg: string) => events.push({ level: 'warn', obj, msg }),
+      error: (obj: Record<string, unknown>, msg: string) => events.push({ level: 'error', obj, msg }),
+    };
+    const probeClient = bootstrapGemini(config, capture);
+    const probes = [
+      {
+        label: 'week.generate',
+        name: 'Menu de la semaine',
+        system: 'Tu planifies les repas d’une famille fictive. Réponds uniquement avec le JSON demandé.',
+        parts: 'Propose un seul repas : le dîner (slot dinner, kind recipe) du 2027-01-04, avec recipeId null et une nouvelle recette simple d’omelette pour 2 personnes dans newRecipe. Notes : une phrase.',
+        schema: weekResponseSchema(true),
+      },
+      {
+        label: 'recipe.parse',
+        name: 'Lecture de recette',
+        system: 'Tu structures des recettes de cuisine familiales. Réponds uniquement avec le JSON demandé.',
+        parts: 'Recette à structurer : « Omelette pour 2 : 4 œufs, 20 g de beurre, sel, poivre. Battre les œufs, cuire 5 minutes. »',
+        schema: recipeDraftJsonSchema,
+      },
+    ];
+    for (const p of probes) {
+      events.length = 0;
+      const started = Date.now();
+      try {
+        await probeClient.generateJson({ label: p.label, system: p.system, parts: p.parts, schema: p.schema, thinking: 'low', deadlineMs: 60_000 });
+        const ok = events.find((e) => e.msg.includes('réponse reçue'));
+        const fallbacks = events.filter((e) => e.msg.includes('repli')).map((e) => `${String(e.obj.from ?? '')}→${String(e.obj.to ?? '')}`);
+        console.log(
+          `Gemini sonde « ${p.name} » : OK — format ${String(ok?.obj.schemaMode ?? '?')}${fallbacks.length ? ` (replis ${fallbacks.join(', ')})` : ''}, ${((Date.now() - started) / 1000).toFixed(1)} s`,
+        );
+      } catch (err) {
+        const fail = events.find((e) => e.level === 'error');
+        const detail = String(fail?.obj.detail ?? (err as Error).message).slice(0, 220);
+        console.log(`Gemini sonde « ${p.name} » : ÉCHEC — ${detail}`);
+      }
+      for (const e of events.filter((x) => x.level === 'warn')) {
+        console.log(`Gemini sonde « ${p.name} » : avertissement — ${e.msg} ${String(e.obj.detail ?? '').slice(0, 220)}`);
+      }
+    }
   },
   async migrate(_args, { db }) {
     const applied = await runMigrations(db, console.log);
