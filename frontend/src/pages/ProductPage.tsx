@@ -2,13 +2,14 @@ import { useState } from 'react';
 import { PromoBadge } from '@/components/catalog/PromoBadge';
 import { useNavigate, useParams } from 'react-router-dom';
 import { toast } from 'sonner';
-import { Barcode, Info, Pencil, RefreshCw, Sparkles, Trash2 } from 'lucide-react';
-import type { AllergenCode, Nutrition, PriceSource, ProductDetail, ProductOfferDto } from '@shared/api-types';
+import { Barcode, Check, Info, Minus, Pencil, RefreshCw, Sparkles, Trash2 } from 'lucide-react';
+import type { AllergenCode, Nutrition, PriceSource, ProductDetail, ProductOfferDto, QualityPreferences } from '@shared/api-types';
 import { ApiError, errorMessage } from '@/api/client';
 import { useMe } from '@/api/queries/auth';
 import { useDeleteProduct, useEnrichProduct, useProduct } from '@/api/queries/catalog';
 import { useRefMaps } from '@/api/queries/reference';
 import { ProductImage } from '@/components/catalog/ProductThumb';
+import { QUALITY_TIERS, QualityBadges, qualityBadgeSpecs, QualityTierScale } from '@/components/catalog/QualityBadges';
 import { Badge, Button, Card, CardDescription, CardHeader, CardTitle, EmptyState, LinkButton, PageHeader, Price, Skeleton, SkeletonText, useConfirm } from '@/components/ui';
 import { cn } from '@/lib/cn';
 import { formatDateFr, formatGrams, formatKcal, formatNumber, formatTimeFr, NBSP } from '@/lib/format';
@@ -142,6 +143,7 @@ function ProductView({ product }: { product: ProductDetail }) {
           </Card>
           <div className="flex flex-wrap items-center gap-2">
             {product.nutriscore && <NutriScore grade={product.nutriscore} size="sm" />}
+            <QualityBadges quality={product.quality} size="sm" />
             {product.custom && (
               <Badge tone="aubergine" icon="🏡">
                 Produit perso
@@ -163,6 +165,7 @@ function ProductView({ product }: { product: ProductDetail }) {
 
         <div className="flex min-w-0 flex-col gap-4">
           <PriceCard product={product} preferred={preferred} onEdit={canEdit ? () => setEditing(true) : undefined} />
+          <QualityCard product={product} prefs={me.data?.household.settings.quality} />
           <PackCard product={product} onEdit={canEdit ? () => setEditing(true) : undefined} />
           <HistoryCard product={product} />
         </div>
@@ -238,6 +241,87 @@ function PriceCard({ product, preferred, onEdit }: { product: ProductDetail; pre
             <OfferRow key={o.source} offer={o} retained={o.source === product.priceSource} />
           ))}
         </ul>
+      )}
+    </Card>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Gamme et labels (qualité)
+// ---------------------------------------------------------------------------
+
+interface PreferenceNote {
+  ok: boolean;
+  text: string;
+}
+
+/**
+ * Le produit au regard des préférences de qualité du foyer (settings.quality), mêmes règles que le
+ * serveur (catalog/quality.ts) ; la préférence Label Rouge vaut ici pour le rayon boucherie.
+ */
+function preferenceNotes(p: ProductDetail, prefs: QualityPreferences | undefined): PreferenceNote[] {
+  const q = p.quality;
+  if (!q || !prefs || !p.isFood) return [];
+  const notes: PreferenceNote[] = [];
+  const bio = q.labels.includes('bio');
+  const fruitsLegumes = p.rayon === 'fruits_legumes';
+  const bioWanted = prefs.bio === 'toujours' || prefs.bio === 'quand_possible' || (prefs.bio === 'fruits_legumes' && fruitsLegumes);
+  if (bioWanted) notes.push(bio ? { ok: true, text: 'Bio, comme vous le préférez' } : { ok: false, text: prefs.bio === 'fruits_legumes' ? 'Pas bio : vous préférez le bio pour les fruits et légumes' : 'Pas bio : vous préférez le bio' });
+  else if (prefs.bio === 'jamais' && bio) notes.push({ ok: false, text: 'Bio : vous préférez ne pas payer le surcoût du bio' });
+  if (prefs.preferLabelRouge && p.rayon === 'boucherie') {
+    if (q.labels.includes('label_rouge')) notes.push({ ok: true, text: 'Label Rouge, comme vous le préférez pour la viande' });
+    else if (q.labels.includes('fermier')) notes.push({ ok: true, text: 'Fermier, à défaut de Label Rouge' });
+    else notes.push({ ok: false, text: 'Pas Label Rouge : vous le préférez pour la viande et la volaille' });
+  }
+  if (prefs.avoidPremierPrix && q.tier === 'premier_prix') notes.push({ ok: false, text: 'Premier prix : vous préférez l’éviter' });
+  if (prefs.preferMdd && q.storeBrand && q.tier !== 'premier_prix') notes.push({ ok: true, text: 'Marque distributeur, comme vous le préférez' });
+  return notes;
+}
+
+function QualityCard({ product, prefs }: { product: ProductDetail; prefs: QualityPreferences | undefined }) {
+  const q = product.quality;
+  if (!q || (!product.isFood && !qualityBadgeSpecs(q).length)) return null;
+  const tier = QUALITY_TIERS.find((t) => t.tier === q.tier);
+  const labels = qualityBadgeSpecs(q).filter((s) => !s.tier);
+  const notes = preferenceNotes(product, prefs);
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle icon="🏷️">Gamme et labels</CardTitle>
+        <CardDescription>
+          {tier?.label}
+          {q.brand && q.brand !== tier?.label ? ` · ${q.brand}` : ''}
+          {q.tier === 'marque' ? ' : marque nationale ou produit sans marque.' : q.tier === 'premier_prix' ? ' : la gamme la moins chère.' : '.'}
+        </CardDescription>
+      </CardHeader>
+      <QualityTierScale tier={q.tier} />
+      {labels.length > 0 && (
+        <ul className="mt-4 flex flex-col gap-2">
+          {labels.map((l) => (
+            <li key={l.kind} className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-ink-soft">
+              <Badge tone={l.tone} icon={l.icon ? <span aria-hidden="true">{l.icon}</span> : undefined}>
+                {l.label}
+              </Badge>
+              <span>{l.description}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {notes.length > 0 && (
+        <div className="mt-4 rounded-2xl bg-surface-2 px-3.5 py-3">
+          <p className="text-[13px] font-semibold text-ink">Selon vos préférences</p>
+          <ul className="mt-1.5 flex flex-col gap-1">
+            {notes.map((n) => (
+              <li key={n.text} className="flex items-start gap-1.5 text-[13px] text-ink-soft">
+                {n.ok ? <Check className="mt-0.5 size-3.5 shrink-0 text-basil-ink" strokeWidth={3} aria-hidden="true" /> : <Minus className="mt-0.5 size-3.5 shrink-0 text-saffron-ink" strokeWidth={3} aria-hidden="true" />}
+                <span>{n.text}</span>
+              </li>
+            ))}
+          </ul>
+          <LinkButton to="/reglages" variant="ghost" size="sm" className="mt-1 -ml-3">
+            Modifier mes préférences
+          </LinkButton>
+        </div>
       )}
     </Card>
   );

@@ -443,6 +443,14 @@ interface CallInfo {
 const CHECK_PROMPT = 'Réponds uniquement OK';
 const IMAGE_ONLY_DIRECTIVE = "IMPÉRATIF : réponds directement par l'IMAGE générée, ne réponds jamais par du texte.";
 
+/** thinkingConfig selon la famille du modèle (null : rien à envoyer). */
+export function thinkingConfigFor(model: string, level: 'low'): Record<string, unknown> | null {
+  const m = model.replace(/^.*\//, '');
+  if (/^gemini-[3-9]/.test(m)) return { thinkingLevel: level };
+  if (/^gemini-2\.5-flash/.test(m)) return { thinkingBudget: 1024 };
+  return null;
+}
+
 function normalizeModel(model: string): string {
   return model.trim().replace(/^models\//, '');
 }
@@ -653,7 +661,7 @@ export class RestGeminiClient implements GeminiClient {
     return SCHEMA_MODES.indexOf(a) >= SCHEMA_MODES.indexOf(b) ? a : b;
   }
 
-  private buildJsonBody<T>(opts: GenerateJsonOptions<T>, parts: ApiPart[], mode: SchemaMode, correction: string | null): ApiRequest {
+  private buildJsonBody<T>(opts: GenerateJsonOptions<T>, parts: ApiPart[], mode: SchemaMode, correction: string | null, model: string): ApiRequest {
     const userParts: ApiPart[] = [...parts];
     if (mode === 'none') userParts.push({ text: schemaInstruction(opts.schema) });
     if (correction) userParts.push({ text: correction });
@@ -661,8 +669,13 @@ export class RestGeminiClient implements GeminiClient {
     if (mode === 'json') generationConfig.responseJsonSchema = toResponseJsonSchema(opts.schema);
     else if (mode === 'openapi') generationConfig.responseSchema = toGeminiSchema(opts.schema);
     if (opts.temperature !== undefined) generationConfig.temperature = opts.temperature;
+    const thinking = opts.thinking && !this.noThinkingConfig.has(model) ? thinkingConfigFor(model, opts.thinking) : null;
+    if (thinking) generationConfig.thinkingConfig = thinking;
     return { ...this.systemInstruction(opts.system), contents: [{ role: 'user', parts: userParts }], generationConfig };
   }
+
+  /** Modèles qui refusent thinkingConfig (400) : on n'en envoie plus. */
+  private readonly noThinkingConfig = new Set<string>();
 
   private async requestJson<T>(
     call: CallInfo,
@@ -674,9 +687,20 @@ export class RestGeminiClient implements GeminiClient {
     for (;;) {
       let resp: ApiResponse;
       try {
-        resp = await this.post(call, this.buildJsonBody(opts, parts, mode, correction));
+        resp = await this.post(call, this.buildJsonBody(opts, parts, mode, correction, call.model));
       } catch (err) {
         const message = err instanceof GeminiApiError ? err.info.apiMessage ?? err.message : '';
+        if (
+          opts.thinking &&
+          !this.noThinkingConfig.has(call.model) &&
+          err instanceof GeminiApiError &&
+          err.info.status === 400 &&
+          /thinking/i.test(message)
+        ) {
+          this.noThinkingConfig.add(call.model);
+          this.log.warn({ label: call.label, model: call.model, detail: this.redact(truncate(message, 300)) }, 'gemini : thinkingConfig refusé, repli sans');
+          continue;
+        }
         const schemaRejected = err instanceof GeminiApiError && err.info.status === 400 && err.reason === 'bad_request' && /schema/i.test(message);
         if (!schemaRejected || mode === 'none') throw err;
         const next = SCHEMA_MODES[SCHEMA_MODES.indexOf(mode) + 1];
@@ -898,6 +922,11 @@ export class RestGeminiClient implements GeminiClient {
 
   // --- Divers ----------------------------------------------------------------------
 
+  /** Durée écoulée depuis le début de l'appel (ms), si l'appel a une échéance. */
+  private elapsed(call: CallInfo): number | undefined {
+    return call.deadlineAt != null && call.deadlineMs != null ? this.now() - (call.deadlineAt - call.deadlineMs) : undefined;
+  }
+
   private logSuccess(call: CallInfo, resp: ApiResponse, extra: Record<string, unknown> = {}): void {
     const u = resp.usageMetadata;
     this.log.info(
@@ -908,6 +937,7 @@ export class RestGeminiClient implements GeminiClient {
         promptTokens: u?.promptTokenCount,
         outputTokens: u?.candidatesTokenCount,
         thoughtsTokens: u?.thoughtsTokenCount,
+        elapsedMs: this.elapsed(call),
         ...extra,
       },
       'gemini : réponse reçue',
@@ -929,6 +959,7 @@ export class RestGeminiClient implements GeminiClient {
         googleStatus: e.info.googleStatus,
         googleReason: e.info.googleReason,
         finishReason: e.info.finishReason,
+        elapsedMs: this.elapsed(call),
         detail: this.redact(truncate(e.message, 1000)),
       },
       "gemini : échec de l'appel",

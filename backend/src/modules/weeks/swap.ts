@@ -5,13 +5,15 @@ import { formatEurosFr } from '../../domain/budget';
 import { daysBetween, todayParis } from '../../lib/dates';
 import { conflict } from '../../lib/errors';
 import { getGemini, type GeminiClient } from '../../services/gemini';
+import { loadRecipesNutrition } from '../nutrition/store';
 import { buildHouseholdContext, contextToPrompt } from '../../services/gemini/context';
 import { parseRecipeDraft } from '../recipes/draft';
 import { isCompatible, normName } from '../recipes/ingredients';
 import { formatMinutesFr, joinFr } from './attendance';
 import { offerPromptLine, promptOffers } from '../catalog/deals';
 import { effectiveCostPerServing, eligible, keysMatch, scoreRecipe, type ExpiringItem, type PlannerRecipe } from './heuristic';
-import { loadPlanningData, plannerSlotFor, presentOf, type PlanningData } from './planner';
+import { loadPlanningData, parsePlanningInstructions, plannerSlotFor, presentOf, type PlanningData } from './planner';
+import { applicableConstraints, constraintMatches, resolveSlotRules, rulesText, satisfiesRules, type PlanConstraint, type SlotRules } from './constraints';
 import { buildSwapPrompt, mealLabelFr, shortDayFr, SWAP_SYSTEM, swapResponseSchema, type SwapIdea } from './prompts';
 import { buildWeek, loadMealRow, loadWeekRow, slotOrderKey } from './service';
 import { getHouseholdRow } from '../household/service';
@@ -24,9 +26,26 @@ import { getHouseholdRow } from '../household/service';
  *       déduites), faster (temps total),
  *       healthier (kcal, légumes, poisson…), use_expiring (produits du placard à DLC proche) ;
  *   - + 1 idée nouvelle de Gemini (brouillon, non enregistré) si l'IA est configurée.
+ * Consignes : celles de la dernière génération de la semaine, les consignes permanentes du foyer
+ * (settings.plannerInstructions) et `instructions` sont lues (constraints.ts) : les recettes
+ * interdites ne sont jamais proposées, celles qui respectent les exigences du repas (« viande à
+ * chaque repas », « poisson le vendredi » tenu par le plat actuel…) passent en premier ; l'idée de
+ * Gemini est vérifiée de même.
  * Pour appliquer une recette existante : PATCH /meals/:id { recipeId } ; pour une idée :
  * POST /recipes (brouillon) puis PATCH /meals/:id.
  */
+
+/** Consignes de la dernière génération complète de la semaine (journal des événements). */
+export async function loadWeekInstructions(db: Queryable, householdId: Uuid, weekStart: string): Promise<string | null> {
+  const row = await db.maybeOne<{ instructions: string | null }>(
+    `SELECT payload->>'instructions' AS instructions FROM events
+      WHERE household_id = $1 AND type = 'menu_generated' AND payload->>'weekStart' = $2
+      ORDER BY (payload->'mealIds' IS NULL OR jsonb_typeof(payload->'mealIds') = 'null') DESC, id DESC
+      LIMIT 1`,
+    [householdId, weekStart],
+  );
+  return row?.instructions?.trim() || null;
+}
 
 const NBSP = '\u00a0';
 const HEALTHY_TAGS = ['légumes', 'legumes', 'healthy', 'léger', 'leger', 'équilibré', 'equilibre', 'végétarien', 'vegetarien', 'salade', 'soupe', 'vapeur', 'poisson', 'protéiné'];
@@ -154,7 +173,7 @@ export async function proposeSwaps(
   db: Queryable,
   householdId: Uuid,
   mealId: Uuid,
-  body: { mode: SwapMode; instructions?: string },
+  body: { mode: SwapMode; instructions?: string; useAi?: boolean; excludeRecipeIds?: Uuid[] },
   opts: { gemini?: GeminiClient; log?: FastifyBaseLogger } = {},
 ): Promise<SwapProposal[]> {
   const today = todayParis();
@@ -163,7 +182,24 @@ export async function proposeSwaps(
   const [week, household] = await Promise.all([loadWeekRow(db, householdId, row.week_id), getHouseholdRow(db, householdId)]);
   const build = await buildWeek(db, householdId, week, { ...household, meal_slots: [...new Set([...household.meal_slots, row.slot])] });
   const data: PlanningData = await loadPlanningData(db, householdId, build, today);
-  const slot = plannerSlotFor(data, row);
+  const baseSlot = plannerSlotFor(data, row);
+  // Consignes de la semaine (dernière génération), permanentes et de la demande.
+  const weekInstructions = await loadWeekInstructions(db, householdId, week.start_date);
+  // La consigne de la demande l'emporte : elle passe au niveau « ponctuel », les consignes de la semaine
+  // rejoignent alors les consignes permanentes (moins prioritaires).
+  const permanent = household.settings?.plannerInstructions ?? null;
+  const parsed = body.instructions
+    ? parsePlanningInstructions(data, body.instructions, [weekInstructions, permanent].filter(Boolean).join('. ') || null)
+    : parsePlanningInstructions(data, weekInstructions, permanent);
+  const excluded = new Set(body.excludeRecipeIds ?? []);
+  const applicable = parsed.constraints.length ? applicableConstraints(parsed.constraints, { date: row.date, slot: row.slot, presentNames: baseSlot.presentNames }) : [];
+  const currentForRules = row.recipe_id ? (data.plannerById.get(row.recipe_id) ?? null) : null;
+  // Exigences de quantité tenues par le plat actuel (« poisson le vendredi ») : à conserver.
+  const kept: PlanConstraint[] = applicable.filter(
+    (c) => c.mode === 'require' && (c.quantity.type === 'atLeast' || c.quantity.type === 'perDay') && !!currentForRules && constraintMatches(c, currentForRules),
+  );
+  const rules: SlotRules | null = applicable.length ? resolveSlotRules(applicable, kept) : null;
+  const slot = rules?.maxMinutes != null ? { ...baseSlot, maxMinutes: Math.min(rules.maxMinutes, baseSlot.maxMinutes ?? Infinity) } : baseSlot;
   const dto = build.mealsById.get(mealId);
   const current = row.recipe_id ? (build.recipes.get(row.recipe_id) ?? null) : null;
   const usedElsewhere = new Set(build.rows.filter((r) => r.id !== mealId && r.status !== 'skipped' && r.recipe_id).map((r) => r.recipe_id as Uuid));
@@ -186,22 +222,27 @@ export async function proposeSwaps(
   }
   const cands: Candidate[] = [];
   const reused: Candidate[] = [];
+  /** Compatibles mais hors exigences des consignes : seulement s'il ne reste rien d'autre. */
+  const offRule: Candidate[] = [];
   for (const r of data.plannerRecipes) {
-    if (r.id === row.recipe_id || !eligible(r, slot)) continue;
+    if (r.id === row.recipe_id || excluded.has(r.id) || !eligible(r, slot)) continue;
+    if (rules?.forbid.some((c) => constraintMatches(c, r))) continue;
     const summary = summaries.get(r.id);
     if (!summary) continue;
     const d = scoreRecipe(r, slot, { neighbours, proteinCount: new Map(), targetPerServingCents: target, expiring: data.expiring, lastUse: (id) => data.recentUse[id] ?? data.plannerById.get(id)?.lastCookedAt ?? null });
     const expiring = data.expiring.filter((e) => (e.expiryDate == null || row.date <= e.expiryDate) && r.ingredientKeys.some((k) => keysMatch(k, e.key)));
-    (usedElsewhere.has(r.id) ? reused : cands).push({ r, summary, base: d.score, expiring });
+    const conform = !rules || (satisfiesRules(r, rules) && (rules.maxMinutes == null || (r.totalMinutes != null && r.totalMinutes <= rules.maxMinutes)));
+    (!conform ? offRule : usedElsewhere.has(r.id) ? reused : cands).push({ r, summary, base: d.score, expiring });
   }
   const currentPlanner = row.recipe_id ? (data.plannerById.get(row.recipe_id) ?? null) : null;
   const { matching, others } = rankCandidates(body.mode, cands, current, currentPlanner);
   const fallback = rankCandidates(body.mode, reused, current, currentPlanner);
+  const outside = rankCandidates(body.mode, offRule, current, currentPlanner);
 
   // Idée Gemini (facultative, jamais bloquante).
   const gemini = opts.gemini ?? getGemini();
   let idea: SwapIdea | null = null;
-  if (gemini.configured) {
+  if (gemini.configured && body.useAi !== false) {
     try {
       const present = presentOf(data, mealId);
       const ex = slot.exclusions;
@@ -225,6 +266,7 @@ export async function proposeSwaps(
           expiring: data.expiring.map((e) => ({ label: e.label, expiryDate: e.expiryDate })),
           knownTitles,
           promos: body.mode === 'cheaper' ? promptOffers(data.promo, 20, ex).map((o) => offerPromptLine(o)) : [],
+          rules: rules ? rulesText(rules) || null : null,
         }),
         schema: swapResponseSchema,
         temperature: 0.9,
@@ -235,6 +277,10 @@ export async function proposeSwaps(
             throw new Error('recette incompatible avec les allergies ou régimes des présents');
           }
           if (known.has(normName(draft.title))) throw new Error('recette déjà connue du foyer');
+          if (rules) {
+            const subject = { title: draft.title, tags: draft.tags ?? [], course: draft.course ?? 'main', dietFlags: draft.dietFlags ?? [] };
+            if (!satisfiesRules(subject, rules)) throw new Error('recette contraire aux consignes du foyer');
+          }
           const reason = typeof o.reason === 'string' && o.reason.trim() ? o.reason.trim().slice(0, 300) : 'Une idée nouvelle de l’assistant.';
           return { draft, reason };
         },
@@ -245,24 +291,35 @@ export async function proposeSwaps(
     }
   }
 
-  // 2 à 3 propositions : les meilleures selon le mode (+ l'idée Gemini), complétées au besoin.
+  // Jusqu'à 3 propositions : les meilleures selon le mode (+ l'idée Gemini), complétées au besoin.
   const wanted = idea ? 2 : 3;
   const picked = matching.slice(0, wanted);
-  for (const c of [...others, ...fallback.matching, ...fallback.others]) {
-    if (picked.length + (idea ? 1 : 0) >= 2) break;
+  // Filtre précis (moins cher, plus rapide…) : on ne complète par d'autres plats que s'il en manque
+  // vraiment (moins de 2) ; « au hasard » : toujours 3.
+  const minTotal = body.mode === 'other' ? 3 : 2;
+  for (const c of [...others, ...fallback.matching, ...fallback.others, ...outside.matching, ...outside.others]) {
+    if (picked.length + (idea ? 1 : 0) >= minTotal) break;
     if (!picked.includes(c)) picked.push(c);
   }
+  const offRuleIds = new Set(offRule.map((c) => c.r.id));
+  const ruleLabel = rules ? [...rules.require.map((c) => c.label), ...(rules.timeBy ? [rules.timeBy.label] : [])] : [];
   const proposals: SwapProposal[] = picked.map((c) => {
     const isMatching = matching.includes(c) || fallback.matching.includes(c);
     const reason = reasonFor(isMatching ? body.mode : 'other', c, current, today, currentPlanner);
     const already = elsewhere.get(c.r.id);
+    const off = offRuleIds.has(c.r.id) && ruleLabel.length ? ` Ne respecte pas la consigne ${ruleLabel.map((l) => `«${NBSP}${l}${NBSP}»`).join(', ')}.` : '';
     return {
       recipe: c.summary,
       draft: null,
-      reason: already ? `${reason} Déjà prévue ${already} cette semaine.` : reason,
+      reason: `${already ? `${reason} Déjà prévue ${already} cette semaine.` : reason}${off}`,
       estimatedCostCents: c.summary.costPerServingCents != null ? Math.round(c.summary.costPerServingCents * Math.max(1, slot.servings)) : null,
     };
   });
-  if (idea && proposals.length < 3) proposals.push({ recipe: null, draft: idea.draft, reason: idea.reason, estimatedCostCents: null });
+  const nutrition = await loadRecipesNutrition(db, householdId, picked.map((c) => c.r.id));
+  for (const p of proposals) if (p.recipe) p.nutrition = nutrition.get(p.recipe.id) ?? null;
+  if (idea && proposals.length < 3) {
+    const n = idea.draft.nutritionPerServing;
+    proposals.push({ recipe: null, draft: idea.draft, reason: idea.reason, estimatedCostCents: null, nutrition: n ? { perPortion: n, coverage: 1, source: 'recipe' } : null });
+  }
   return proposals;
 }

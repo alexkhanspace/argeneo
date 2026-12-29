@@ -5,7 +5,7 @@ import { usePatchRecipe } from '@/api/queries/recipes';
 import { useReference } from '@/api/queries/reference';
 import { Card, CardHeader, CardTitle, SegmentedControl } from '@/components/ui';
 import { cn } from '@/lib/cn';
-import { formatDateFr, formatGrams, formatKcal, NBSP } from '@/lib/format';
+import { formatDateFr, NBSP } from '@/lib/format';
 import { ALLERGEN_FALLBACK, DIET_FLAG_FALLBACK, FREQUENCY_OPTIONS } from '../constants';
 import { cookedCountText, ratingLook, ratingText, sinceText } from '../format';
 
@@ -62,31 +62,6 @@ export function AllergenFacts({ recipe, className }: { recipe: RecipeDetail; cla
           </ul>
         </div>
       )}
-    </div>
-  );
-}
-
-/** Apports estimés par portion (si connus). */
-export function NutritionFacts({ recipe, className }: { recipe: RecipeDetail; className?: string }) {
-  const n = recipe.nutritionPerServing;
-  if (!n || (n.kcal === undefined && n.proteins === undefined && n.carbs === undefined && n.fat === undefined)) return null;
-  const tiles = [
-    { label: 'Énergie', value: formatKcal(n.kcal), tone: 'bg-tomato-soft text-tomato-ink' },
-    { label: 'Protéines', value: formatGrams(n.proteins), tone: 'bg-blueberry-soft text-blueberry-ink' },
-    { label: 'Glucides', value: formatGrams(n.carbs), tone: 'bg-saffron-soft text-saffron-ink' },
-    { label: 'Lipides', value: formatGrams(n.fat), tone: 'bg-aubergine-soft text-aubergine-ink' },
-  ];
-  return (
-    <div className={className}>
-      <h3 className="mb-1.5 text-xs font-bold tracking-[0.08em] text-ink-soft uppercase">Apports par portion (estimés)</h3>
-      <dl className="grid grid-cols-4 gap-2">
-        {tiles.map((t) => (
-          <div key={t.label} className={cn('rounded-2xl px-2 py-2.5 text-center', t.tone)}>
-            <dt className="text-[11px] font-bold tracking-wide uppercase opacity-80">{t.label}</dt>
-            <dd className="tabular mt-0.5 font-display text-[15px] font-semibold">{t.value}</dd>
-          </div>
-        ))}
-      </dl>
     </div>
   );
 }

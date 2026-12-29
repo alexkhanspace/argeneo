@@ -1,16 +1,17 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { CalendarCheck2, RefreshCw, Sparkles, Wand2 } from 'lucide-react';
+import { CalendarCheck2, Check, CircleHelp, RefreshCw, Sparkles, Wand2 } from 'lucide-react';
 import type { BudgetAdvice, HouseholdSettings, Uuid, WeekDetail } from '@shared/api-types';
 import { ApiError, errorMessage } from '@/api/client';
 import { useDeals } from '@/api/queries/deals';
 import { useGenerateWeek } from '@/api/queries/weeks';
-import { Badge, BudgetGauge, Button, Chip, Dialog, Field, Input, NumberStepper, SegmentedControl, Switch, Textarea } from '@/components/ui';
+import { Badge, BudgetGauge, Button, Dialog, Field, Input, NumberStepper, SegmentedControl, Switch, Textarea } from '@/components/ui';
 import { cn } from '@/lib/cn';
 import { formatEuros, formatWeekRange, NBSP, plural, todayIso } from '@/lib/format';
 import { savingRecipes } from '@/features/deals/format';
-import { allMeals, INSTRUCTION_EXAMPLES, isToPlan, promoSavingsNote, splitNotes, weekSlots, weekStats } from './meta';
+import { allMeals, isToPlan, promoSavingsNote, splitNotes, weekSlots, weekStats } from './meta';
 import { promoCutoff } from './promo';
+import { InstructionChips } from './InstructionChips';
 
 export interface GenerateDialogProps {
   open: boolean;
@@ -131,14 +132,6 @@ function GenerateForm({ week, settings, householdBudgetCents, aiConfigured, advi
   const showScope = emptyIds.length > 0 && replaced > 0;
   const targetCount = scope === 'empty' && showScope ? emptyIds.length : fillableAll.length;
 
-  const addExample = (text: string) => {
-    setInstructions((cur) => {
-      const t = cur.trim();
-      if (t.toLocaleLowerCase('fr-FR').includes(text.toLocaleLowerCase('fr-FR'))) return cur;
-      return t ? `${t.replace(/[.;,]$/, '')}, ${text.charAt(0).toLocaleLowerCase('fr-FR')}${text.slice(1)}` : text;
-    });
-  };
-
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     const budget = parseEuros(budgetText);
@@ -188,19 +181,14 @@ function GenerateForm({ week, settings, householdBudgetCents, aiConfigured, advi
         </Field>
       )}
 
-      <Field label="Consignes pour cette semaine" optional hint="Kourses en tient compte en plus de vos consignes permanentes.">
-        <Textarea value={instructions} onChange={(e) => setInstructions(e.target.value)} maxLength={1000} rows={2} placeholder="Ex. plus de légumes, raclette samedi soir…" />
+      <Field
+        label="Consignes pour cette semaine"
+        optional
+        hint="Appliquées comme des règles, avec ou sans IA, en plus de vos consignes permanentes : jours, midi ou soir, « à chaque repas », « pas de… »."
+      >
+        <Textarea value={instructions} onChange={(e) => setInstructions(e.target.value)} maxLength={1000} rows={2} placeholder="Ex. viande à chaque repas, poisson le vendredi, rien de long mercredi…" />
       </Field>
-      <div className="no-scrollbar -mx-5 -mt-3 flex gap-2 overflow-x-auto px-5 pb-0.5 sm:mx-0 sm:flex-wrap sm:overflow-visible sm:px-0" role="group" aria-label="Exemples de consignes">
-        {INSTRUCTION_EXAMPLES.map((ex) => {
-          const used = instructions.toLocaleLowerCase('fr-FR').includes(ex.toLocaleLowerCase('fr-FR'));
-          return (
-            <Chip key={ex} size="sm" icon={used ? '✓' : '＋'} onClick={() => addExample(ex)} selected={used} tone="saffron">
-              {ex}
-            </Chip>
-          );
-        })}
-      </div>
+      <InstructionChips value={instructions} onChange={setInstructions} maxLength={1000} className="-mt-3" />
 
       <div className="grid gap-5 sm:grid-cols-2">
         <Field label="Budget de la semaine" error={budgetError} hint={advice ? `Conseillé${NBSP}: ${formatEuros(advice.recommendedCents, { compact: true })}` : undefined}>
@@ -362,6 +350,82 @@ export function PromoSavingsCallout({ note, amount, className }: { note: string;
   );
 }
 
+const UNDERSTOOD_RE = /^Consignes comprises\s*:\s*(.+?)\.?$/;
+const IGNORED_RE = /^(?:Consignes? non comprises?|Transmis tel quel à l’assistant[^:]*)\s*:\s*(.+?)(?:\s*\(essayez.*)?\.?$/;
+
+/**
+ * Consignes comprises / non comprises : champs de la réponse de génération, sinon phrases
+ * « Consignes comprises : … » des notes. Les phrases correspondantes sont retirées des notes.
+ */
+export function instructionReport(week: Pick<WeekDetail, 'generationNotes' | 'understoodInstructions' | 'ignoredInstructions'>): {
+  understood: string[];
+  ignored: string[];
+  rest: string[];
+} {
+  const lines = splitNotes(week.generationNotes);
+  let understood: string[] = [];
+  let ignored: string[] = [];
+  const rest: string[] = [];
+  for (const l of lines) {
+    const u = UNDERSTOOD_RE.exec(l);
+    const i = IGNORED_RE.exec(l);
+    if (u) understood = u[1].split(/\s*;\s*/).filter(Boolean);
+    else if (i) ignored = [...i[1].matchAll(/«\s*([^»]+?)\s*»/g)].map((m) => m[1]);
+    else rest.push(l);
+  }
+  return { understood: week.understoodInstructions ?? understood, ignored: week.ignoredInstructions ?? ignored, rest };
+}
+
+function capFirst(s: string): string {
+  return s ? s.charAt(0).toLocaleUpperCase('fr-FR') + s.slice(1) : s;
+}
+
+/** Ce que Kourses a compris des consignes (✓) et ce qu'il n'a pas su lire (à reformuler). */
+export function InstructionReport({ understood, ignored, ai = false, className }: { understood: string[]; ignored: string[]; ai?: boolean; className?: string }) {
+  return (
+    <section className={cn('rounded-2xl border border-line/70 bg-surface p-4', className)} aria-labelledby="instruction-report-title">
+      <h3 id="instruction-report-title" className="mb-2.5 text-sm font-bold text-ink">
+        Vos consignes
+      </h3>
+      {understood.length > 0 && (
+        <ul className="flex flex-col gap-1.5" aria-label="Consignes comprises">
+          {understood.map((u) => (
+            <li key={u} className="flex items-start gap-2 text-[14px] leading-snug text-ink">
+              <span className="mt-px inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-basil-soft text-basil-ink" aria-hidden="true">
+                <Check className="size-3.5" strokeWidth={3} />
+              </span>
+              <span>
+                {capFirst(u)}
+                <span className="sr-only"> : comprise</span>
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {ignored.length > 0 && (
+        <div className={cn('flex items-start gap-2 rounded-xl bg-saffron-soft p-3 text-[13px] leading-snug text-saffron-ink', understood.length > 0 && 'mt-3')} role="status">
+          <CircleHelp className="mt-px size-4 shrink-0" aria-hidden="true" />
+          {ai ? (
+            <p>
+              <span className="font-semibold">
+                Transmis tel quel à l’assistant{NBSP}: {ignored.map((x) => `«${NBSP}${x}${NBSP}»`).join(', ')}.
+              </span>{' '}
+              Kourses n’a pas pu le vérifier automatiquement{NBSP}: pour une règle stricte, écrivez par exemple «{NBSP}poisson le vendredi{NBSP}» ou «{NBSP}pas de porc{NBSP}».
+            </p>
+          ) : (
+            <p>
+              <span className="font-semibold">
+                {ignored.length > 1 ? 'Pas comprises' : 'Pas comprise'}{NBSP}: {ignored.map((x) => `«${NBSP}${x}${NBSP}»`).join(', ')}.
+              </span>{' '}
+              Reformulez simplement, par exemple «{NBSP}poisson le vendredi{NBSP}», «{NBSP}pas de porc{NBSP}» ou «{NBSP}rapide le soir{NBSP}».
+            </p>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
 /** Résultat : méthode, repas remplis, coût estimé, économies grâce aux promos, notes de génération. */
 function GenerationResult({
   week,
@@ -380,7 +444,8 @@ function GenerationResult({
 }) {
   const stats = weekStats(week);
   const diff = countChangedMeals(previous, week);
-  const { note: savingsNote, amount: savingsAmount, rest: notes } = promoSavingsNote(splitNotes(week.generationNotes));
+  const { understood, ignored, rest: allNotes } = instructionReport(week);
+  const { note: savingsNote, amount: savingsAmount, rest: notes } = promoSavingsNote(allNotes);
   return (
     <div className="flex flex-col gap-5">
       <div className="flex flex-wrap items-center gap-2">
@@ -421,6 +486,7 @@ function GenerationResult({
         <BudgetGauge label="Estimé" valueCents={week.estimatedCostCents ?? 0} budgetCents={week.budgetCents} markerCents={advice?.recommendedCents ?? null} size="sm" />
       </div>
       {savingsNote && <PromoSavingsCallout note={savingsNote} amount={savingsAmount} />}
+      {(understood.length > 0 || ignored.length > 0) && <InstructionReport understood={understood} ignored={ignored} ai={week.generatedBy === 'gemini'} />}
       {notes.length > 0 && (
         <div>
           <h3 className="mb-2 text-sm font-bold text-ink">Comment ce menu a été composé</h3>

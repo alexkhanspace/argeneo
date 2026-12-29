@@ -68,6 +68,8 @@ export interface PromptMealToFill {
   servings: number;
   maxMinutes: number | null;
   rushed: boolean;
+  /** Consignes qui s'appliquent à ce repas (« viande obligatoire ; interdit : porc »). */
+  rules?: string | null;
 }
 
 export interface WeekPromptData {
@@ -79,6 +81,10 @@ export interface WeekPromptData {
   weekendMaxMinutes: number | null;
   instructions: string | null;
   permanentInstructions: string | null;
+  /** Consignes comprises par Kourses (règles vérifiées après la réponse). */
+  understoodInstructions?: string[];
+  /** Morceaux de consignes que Kourses n'a pas su lire (à interpréter au mieux). */
+  ignoredInstructions?: string[];
   newRecipesMax: number;
   plannedLeftovers: boolean;
   recipes: PromptRecipe[];
@@ -104,6 +110,7 @@ Règles impératives :
 6. Utilise en priorité les produits du placard à consommer rapidement, le plus tôt possible dans la semaine.
 7. Les jours où le foyer saute souvent le repas, propose un plat très rapide.
 8. Tiens compte de ce que chacun aime ou n'aime pas et de ce que l'on sait du foyer.
+9. Les consignes du foyer sont des RÈGLES (« viande à chaque repas », « poisson le vendredi », « pas de porc »…) : chaque repas doit les respecter ; un repas non conforme sera refusé et remplacé. Les consignes de la semaine priment sur les consignes permanentes, et une consigne précise (un jour, un repas) prime sur une consigne générale.
 Réponds uniquement avec le JSON demandé, en français soigné.`;
 
 function personConstraints(p: PromptPerson): string {
@@ -161,6 +168,12 @@ export function buildWeekPrompt(d: WeekPromptData): string {
   if (d.permanentInstructions) L.push(`Consignes permanentes du foyer${NBSP}: ${d.permanentInstructions}`);
   if (d.instructions) L.push(`Consignes pour cette semaine (prioritaires)${NBSP}: ${d.instructions}`);
   L.push('');
+  if (d.understoodInstructions?.length) {
+    L.push('# Consignes à respecter strictement (vérifiées après ta réponse)');
+    for (const u of d.understoodInstructions) L.push(`- ${u}`);
+    if (d.ignoredInstructions?.length) L.push(`À interpréter au mieux${NBSP}: ${d.ignoredInstructions.map((x) => `« ${x} »`).join(', ')}.`);
+    L.push('');
+  }
 
   if (d.economy) {
     L.push('# Mode économies (prioritaire)');
@@ -195,6 +208,7 @@ export function buildWeekPrompt(d: WeekPromptData): string {
       `${String(m.servings).replace('.', ',')} portions`,
       m.maxMinutes ? `${formatMinutesFr(m.maxMinutes)} maximum` : null,
       m.rushed ? 'repas souvent sauté ce jour-là : plat très rapide' : null,
+      m.rules ? `consignes${NBSP}: ${m.rules}` : null,
     ].filter(Boolean);
     L.push(`- ${m.date} (${longDayFr(m.date)}, ${SLOT_LABELS_FR[m.slot]}) slot=${m.slot}${NBSP}: ${bits.join(' ; ')}`);
   }
@@ -353,6 +367,8 @@ export interface SwapPromptData {
   knownTitles: string[];
   /** Promotions alimentaires de la semaine (mode « moins cher »). */
   promos?: string[];
+  /** Consignes du foyer qui valent pour ce repas (« viande obligatoire ; interdit : porc »). */
+  rules?: string | null;
 }
 
 export function buildSwapPrompt(d: SwapPromptData): string {
@@ -370,6 +386,7 @@ export function buildSwapPrompt(d: SwapPromptData): string {
   }
   L.push(`Demande${NBSP}: ${SWAP_MODE_FR[d.mode]}.`);
   if (d.instructions) L.push(`Précisions${NBSP}: ${d.instructions}`);
+  if (d.rules) L.push(`Consignes du foyer à respecter${NBSP}: ${d.rules}.`);
   if (d.expiring.length) L.push(`Produits du placard à consommer vite${NBSP}: ${joinFr(d.expiring.map((e) => e.label))}.`);
   if (d.knownTitles.length) L.push(`Recettes déjà connues du foyer (ne pas reproposer)${NBSP}: ${d.knownTitles.slice(0, 120).join(' ; ')}.`);
   if (d.promos?.length) {

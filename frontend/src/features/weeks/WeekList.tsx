@@ -6,6 +6,7 @@ import { cn } from '@/lib/cn';
 import { formatDateFr, formatEuros, NBSP } from '@/lib/format';
 import { MealFeature, MealRow } from './MealCard';
 import { capitalize, isToPlan, type PersonLite } from './meta';
+import { DayNutritionSection } from './WeekNutrition';
 
 export interface WeekListProps {
   week: WeekDetail;
@@ -39,7 +40,7 @@ export function WeekList({ week, persons, today, onOpen, onToggleCooked, cooking
             aria-labelledby={`${dayAnchor(day.date)}-titre`}
             className={cn('scroll-mt-24', isToday && '-mx-2.5 rounded-[30px] bg-tomato-soft/60 p-2.5 ring-1 ring-tomato/20 md:col-span-2 dark:bg-tomato-soft/40')}
           >
-            <header className="mb-2.5 flex items-center gap-2 px-1.5">
+            <header className="mb-1 flex items-center gap-2 px-1.5">
               <h2 id={`${dayAnchor(day.date)}-titre`} className={cn('font-display text-[22px] leading-none font-semibold tracking-[-0.015em]', past && !isToday ? 'text-ink-soft' : 'text-ink')}>
                 {weekday}
               </h2>
@@ -56,7 +57,8 @@ export function WeekList({ week, persons, today, onOpen, onToggleCooked, cooking
                 </span>
               )}
             </header>
-            <div className={cn('flex flex-col gap-2.5', isToday && 'sm:grid sm:grid-cols-2 sm:gap-3')}>
+            <DayNutritionSection day={day} persons={persons} className="px-1.5" />
+            <div className={cn('mt-1.5 flex flex-col gap-2.5', isToday && 'sm:grid sm:grid-cols-2 sm:gap-3')}>
               {day.meals.map((meal) =>
                 isToday && !isToPlan(meal) ? (
                   <MealFeature key={meal.id} meal={meal} persons={persons} today={today} onOpen={onOpen} onToggleCooked={onToggleCooked} cookPending={cookingId === meal.id} />

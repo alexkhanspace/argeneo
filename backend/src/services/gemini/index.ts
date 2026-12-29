@@ -42,6 +42,11 @@ export interface GenerateJsonOptions<T> {
    * défaut 90 s : au-delà, échec `timeout` (503) pour que l'appelant puisse se replier à temps.
    */
   deadlineMs?: number;
+  /**
+   * Effort de réflexion : « low » pour les réponses longues mais simples (menu de la semaine), plus
+   * rapides. Gemini 3.x : thinkingLevel ; 2.5 : petit thinkingBudget. Ignoré si l'API le refuse.
+   */
+  thinking?: 'low';
 }
 
 export interface GenerateTextOptions {

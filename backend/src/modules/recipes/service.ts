@@ -304,7 +304,10 @@ export async function getRecipeDetail(db: Queryable, householdId: Uuid, id: Uuid
     cuisine: row.cuisine,
     sourceNote: row.source_note,
     steps: (row.steps ?? []).map((s) => (s.minutes == null ? { text: s.text } : { text: s.text, minutes: s.minutes })),
-    nutritionPerServing: row.nutrition_per_serving,
+    // Valeur saisie renvoyée telle quelle (le formulaire la renvoie) ; sinon le calcul à jour.
+    nutritionPerServing: cost.nutrition?.source === 'recipe' ? row.nutrition_per_serving : (cost.nutrition?.perServing ?? row.nutrition_per_serving),
+    nutritionCoverage: cost.nutrition?.coverage ?? undefined,
+    nutritionSource: cost.nutrition?.source ?? null,
     scaledServings: cost.servings,
     ingredients: cost.ingredients,
     scaledCostCents: cost.costCents,

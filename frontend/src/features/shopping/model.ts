@@ -137,7 +137,11 @@ export function patchItem(item: ShoppingItemDto, patch: UpdateShoppingItemReques
     // Restes et bon plan dépendent du produit et des paquets : le serveur les recalcule.
     delete next.leftoverCents;
     delete next.leftoverText;
-    if (patch.productId !== undefined) next.promoAlternative = null;
+    if (patch.productId !== undefined) {
+      next.promoAlternative = null;
+      // La raison du choix concernait l'ancien produit.
+      delete next.choiceReason;
+    }
   }
   if (patch.productId !== undefined) {
     if (patch.productId === null) {
@@ -398,6 +402,7 @@ export function adoptDealLocally(list: ShoppingListDetail, itemId: string): Shop
   };
   delete next.leftoverCents;
   delete next.leftoverText;
+  delete next.choiceReason;
   const promoDelta = itemPromoSavingCents(next) - itemPromoSavingCents(item);
   const updated = withTotals({ ...list, items: list.items.map((i) => (i.id === itemId ? next : i)) });
   return {

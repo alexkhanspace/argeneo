@@ -101,6 +101,11 @@ export const SwapMealSchema = obj({
     .max(500, 'consignes : 500 caractères au maximum')
     .transform((v) => v.trim())
     .optional(),
+  useAi: z.boolean({ invalid_type_error: 'useAi : booléen attendu' }).optional(),
+  excludeRecipeIds: z
+    .array(z.string().uuid('excludeRecipeIds : identifiants de recettes attendus'), { invalid_type_error: 'excludeRecipeIds : liste attendue' })
+    .max(50, 'excludeRecipeIds : 50 recettes au maximum')
+    .optional(),
 });
 export type SwapMealParsed = z.infer<typeof SwapMealSchema>;
 

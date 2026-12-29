@@ -10,6 +10,7 @@ import { PersonAvatarStack } from '@/components/persons/PersonAvatar';
 import { Badge, Button, Card, EmptyState, LinkButton, MinutesBadge, Skeleton } from '@/components/ui';
 import { cn } from '@/lib/cn';
 import { formatEuros, mondayOf, NBSP, slotLabelLong } from '@/lib/format';
+import { MealKcal } from '@/features/weeks/MealCard';
 import { MealVisual } from '@/features/weeks/MealVisual';
 import { capitalize, isToPlan, mealMinutes, mealMoment, mealTitle, RATINGS, servingsText } from '@/features/weeks/meta';
 import { SkipDialog } from '@/features/weeks/SkipDialog';
@@ -127,6 +128,7 @@ export function TonightHero({ meal, week, slots, persons, next, today }: Tonight
                     {formatEuros(meal.estimatedCostCents)}
                   </span>
                 )}
+                <MealKcal meal={meal} size="md" className="shadow-soft" />
                 {present.length > 0 && (
                   <span className="ml-auto inline-flex items-center rounded-full bg-surface/90 p-1 pr-2.5 shadow-soft backdrop-blur">
                     <PersonAvatarStack persons={present} size="xs" max={5} />

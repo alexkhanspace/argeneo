@@ -17,6 +17,7 @@ import { MealSheet } from '@/features/weeks/MealSheet';
 import { allMeals, isoWeekNumber, isToPlan, mealMoment, mealTitle, weekSlots, weekStats, type PersonLite } from '@/features/weeks/meta';
 import { MoveDialog } from '@/features/weeks/MoveDialog';
 import { MealPromoProvider } from '@/features/weeks/promo';
+import { QuickSwapProvider } from '@/features/weeks/QuickSwap';
 import { SkipDialog } from '@/features/weeks/SkipDialog';
 import { WeekEmpty, WeekSkeleton } from '@/features/weeks/WeekEmpty';
 import { WeekGrid } from '@/features/weeks/WeekGrid';
@@ -75,10 +76,14 @@ function WeekScreen({ monday }: { monday: IsoDate }) {
   const deals = useDeals({}, { enabled: !pastWeek });
   const hasRecipes = recipes.data ? recipes.data.length > 0 : undefined;
 
-  const personList: PersonLite[] = useMemo(() => (persons.data ?? []).map((p) => ({ id: p.id, name: p.name, avatar: p.avatar, color: p.color, isActive: p.isActive })), [persons.data]);
+  const personList: PersonLite[] = useMemo(
+    () => (persons.data ?? []).map((p) => ({ id: p.id, name: p.name, avatar: p.avatar, color: p.color, isActive: p.isActive, portionFactor: p.portionFactor })),
+    [persons.data],
+  );
   const activeCount = personList.filter((p) => p.isActive).length;
   const slots: MealSlot[] = data ? weekSlots(data) : (household.data?.mealSlots ?? ['lunch', 'dinner']);
   const findMeal = useCallback((id: string | null): MealDto | null => (id && data ? (allMeals(data).find((m) => m.id === id) ?? null) : null), [data]);
+  const weekMeals = useMemo(() => (data ? allMeals(data) : []), [data]);
   const openMeal = findMeal(openMealId);
 
   const goWeek = (m: IsoDate) => navigate(m === mondayOf(today) ? '/semaine' : `/semaine/${m}`, { replace: true });
@@ -175,77 +180,80 @@ function WeekScreen({ monday }: { monday: IsoDate }) {
         </Card>
       ) : (
         <MealPromoProvider deals={pastWeek ? undefined : deals.data} weekStart={monday} today={today}>
-          <div className="flex flex-col gap-5">
-            <WeekHero
-              week={data}
-              advice={advice.data}
-              past={pastWeek}
-              onGenerate={openGenerate}
-              onEditBudget={() => setBudgetOpen(true)}
-              onAbsences={() => setAbsencesOpen(true)}
-              footer={data.absences.length ? <AbsenceChips absences={data.absences} persons={personList} slots={slots} onOpen={() => setAbsencesOpen(true)} /> : undefined}
-            />
+          <QuickSwapProvider findMeal={findMeal} meals={weekMeals} prefetchEnabled={!pastWeek && !emptyWeek}>
+            <div className="flex flex-col gap-5">
+              <WeekHero
+                week={data}
+                advice={advice.data}
+                past={pastWeek}
+                onGenerate={openGenerate}
+                onEditBudget={() => setBudgetOpen(true)}
+                onAbsences={() => setAbsencesOpen(true)}
+                footer={data.absences.length ? <AbsenceChips absences={data.absences} persons={personList} slots={slots} onOpen={() => setAbsencesOpen(true)} /> : undefined}
+                persons={emptyWeek ? undefined : personList}
+              />
 
-            {(data.usesExpiringItems.length > 0 || (data.generatedBy && data.generatedBy !== 'manual')) && (
-              <div className={cn('grid grid-cols-[minmax(0,1fr)] gap-4 lg:items-start [&>*]:min-w-0', data.usesExpiringItems.length > 0 && data.generatedBy && data.generatedBy !== 'manual' && 'lg:grid-cols-[repeat(2,minmax(0,1fr))]')}>
-                <ExpiringCard items={data.usesExpiringItems} />
-                <GenerationNotesCard week={data} />
-              </div>
-            )}
+              {(data.usesExpiringItems.length > 0 || (data.generatedBy && data.generatedBy !== 'manual')) && (
+                <div className={cn('grid grid-cols-[minmax(0,1fr)] gap-4 lg:items-start [&>*]:min-w-0', data.usesExpiringItems.length > 0 && data.generatedBy && data.generatedBy !== 'manual' && 'lg:grid-cols-[repeat(2,minmax(0,1fr))]')}>
+                  <ExpiringCard items={data.usesExpiringItems} />
+                  <GenerationNotesCard week={data} />
+                </div>
+              )}
 
-            {persons.isSuccess && activeCount === 0 && (
-              <Card variant="tinted" tone="blueberry" padding="sm" className="flex items-center gap-3 px-4">
-                <span className="text-2xl" aria-hidden="true">
-                  👨‍👩‍👧
-                </span>
-                <p className="flex-1 text-[14px] text-blueberry-ink">Ajoutez les membres du foyer pour calculer les portions et respecter les allergies.</p>
-                <Button size="sm" variant="soft" tone="blueberry" onClick={() => navigate('/foyer')}>
-                  Foyer
-                </Button>
-              </Card>
-            )}
+              {persons.isSuccess && activeCount === 0 && (
+                <Card variant="tinted" tone="blueberry" padding="sm" className="flex items-center gap-3 px-4">
+                  <span className="text-2xl" aria-hidden="true">
+                    👨‍👩‍👧
+                  </span>
+                  <p className="flex-1 text-[14px] text-blueberry-ink">Ajoutez les membres du foyer pour calculer les portions et respecter les allergies.</p>
+                  <Button size="sm" variant="soft" tone="blueberry" onClick={() => navigate('/foyer')}>
+                    Foyer
+                  </Button>
+                </Card>
+              )}
 
-            {emptyWeek ? (
-              <WeekEmpty mealCount={stats?.total ?? 14} onGenerate={openGenerate} onManual={() => setManual(true)} hasRecipes={hasRecipes} past={pastWeek} onToday={() => goWeek(mondayOf(today))} />
-            ) : (
-              <div className="mt-1">
-                {view === 'grid' ? (
-                  <WeekGrid week={data} slots={slots} persons={personList} today={today} onOpen={(m) => setOpenMealId(m.id)} onToggleCooked={toggleCooked} cookingId={cookingId} onMove={dropMove} />
-                ) : (
-                  <>
-                    <DayStrip week={data} today={today} />
-                    <div className="mt-4">
-                      <WeekList week={data} persons={personList} today={today} onOpen={(m) => setOpenMealId(m.id)} onToggleCooked={toggleCooked} cookingId={cookingId} />
-                    </div>
-                  </>
-                )}
-              </div>
-            )}
+              {emptyWeek ? (
+                <WeekEmpty mealCount={stats?.total ?? 14} onGenerate={openGenerate} onManual={() => setManual(true)} hasRecipes={hasRecipes} past={pastWeek} onToday={() => goWeek(mondayOf(today))} />
+              ) : (
+                <div className="mt-1">
+                  {view === 'grid' ? (
+                    <WeekGrid week={data} slots={slots} persons={personList} today={today} onOpen={(m) => setOpenMealId(m.id)} onToggleCooked={toggleCooked} cookingId={cookingId} onMove={dropMove} />
+                  ) : (
+                    <>
+                      <DayStrip week={data} today={today} />
+                      <div className="mt-4">
+                        <WeekList week={data} persons={personList} today={today} onOpen={(m) => setOpenMealId(m.id)} onToggleCooked={toggleCooked} cookingId={cookingId} />
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
 
-            <MealSheet meal={openMeal} persons={personList} onClose={() => setOpenMealId(null)} onMove={(m) => setMoveId(m.id)} onSkip={(m) => setSkipId(m.id)} />
-            <MoveDialog open={!!moveId} onClose={() => setMoveId(null)} meal={findMeal(moveId)} week={data} slots={slots} />
-            <SkipDialog open={!!skipId} onClose={() => setSkipId(null)} onDone={() => setOpenMealId(null)} meal={findMeal(skipId)} week={data} slots={slots} />
-            <GenerateDialog
-              key={generate.key}
-              open={generate.open}
-              onClose={() => setGenerate((g) => ({ ...g, open: false }))}
-              week={data}
-              settings={household.data?.settings}
-              householdBudgetCents={household.data?.weeklyBudgetCents ?? null}
-              aiConfigured={!!auth.data?.geminiConfigured}
-              advice={advice.data}
-            />
-            <BudgetDialog
-              open={budgetOpen}
-              onClose={() => setBudgetOpen(false)}
-              weekStart={monday}
-              budgetCents={data.budgetCents}
-              estimatedCents={data.estimatedCostCents}
-              householdBudgetCents={household.data?.weeklyBudgetCents ?? null}
-              advice={advice.data}
-            />
-            <AbsencesDialog open={absencesOpen} onClose={() => setAbsencesOpen(false)} weekStart={monday} absences={data.absences} persons={personList} slots={household.data?.mealSlots ?? slots} />
-          </div>
+              <MealSheet meal={openMeal} persons={personList} onClose={() => setOpenMealId(null)} onMove={(m) => setMoveId(m.id)} onSkip={(m) => setSkipId(m.id)} />
+              <MoveDialog open={!!moveId} onClose={() => setMoveId(null)} meal={findMeal(moveId)} week={data} slots={slots} />
+              <SkipDialog open={!!skipId} onClose={() => setSkipId(null)} onDone={() => setOpenMealId(null)} meal={findMeal(skipId)} week={data} slots={slots} />
+              <GenerateDialog
+                key={generate.key}
+                open={generate.open}
+                onClose={() => setGenerate((g) => ({ ...g, open: false }))}
+                week={data}
+                settings={household.data?.settings}
+                householdBudgetCents={household.data?.weeklyBudgetCents ?? null}
+                aiConfigured={!!auth.data?.geminiConfigured}
+                advice={advice.data}
+              />
+              <BudgetDialog
+                open={budgetOpen}
+                onClose={() => setBudgetOpen(false)}
+                weekStart={monday}
+                budgetCents={data.budgetCents}
+                estimatedCents={data.estimatedCostCents}
+                householdBudgetCents={household.data?.weeklyBudgetCents ?? null}
+                advice={advice.data}
+              />
+              <AbsencesDialog open={absencesOpen} onClose={() => setAbsencesOpen(false)} weekStart={monday} absences={data.absences} persons={personList} slots={household.data?.mealSlots ?? slots} />
+            </div>
+          </QuickSwapProvider>
         </MealPromoProvider>
       )}
     </>

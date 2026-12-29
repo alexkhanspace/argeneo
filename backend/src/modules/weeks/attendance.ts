@@ -22,6 +22,8 @@ export interface AttendancePerson {
   id: Uuid;
   name: string;
   portionFactor: number;
+  /** Besoins estimés (kcal/jour) : apports du jour comparés aux besoins (module nutrition). */
+  kcalPerDay?: number;
   allergens: AllergenCode[];
   diets: DietCode[];
   dislikes: string[];
@@ -271,6 +273,7 @@ export async function loadAttendance(db: Queryable, householdId: Uuid, from: Iso
       id: p.id,
       name: p.name,
       portionFactor: p.portionFactor,
+      kcalPerDay: p.kcalPerDay,
       allergens: p.allergens,
       diets: p.diets,
       dislikes: p.dislikes,

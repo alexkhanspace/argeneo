@@ -7,7 +7,7 @@ import { createTestContext, seedProducts, type TestClient, type TestContext } fr
 import { keyOf } from '../recipes/ingredients';
 import { RecipeInputSchema } from '../recipes/schemas';
 import { createRecipe } from '../recipes/service';
-import { generateWeek } from './planner';
+import { generateWeek, WEEK_GEMINI_DEADLINE_MS } from './planner';
 
 /**
  * Mode économies, promotions dans le planning, échéance Gemini, « Replanifier ce repas »
@@ -152,7 +152,7 @@ describe('génération : mode économies', () => {
     const fake = new FakeGemini().on('week.generate', (opts: GenerateJsonOptions<unknown>) => {
       const prompt = String(opts.parts);
       prompts.push(prompt);
-      expect(opts.deadlineMs).toBe(60_000);
+      expect(opts.deadlineMs).toBe(WEEK_GEMINI_DEADLINE_MS);
       const code = /^- (R\d+) · Quiche aux lardons · /m.exec(prompt)?.[1];
       const meals = [...prompt.matchAll(/^- (\d{4}-\d{2}-\d{2}) \([^)]*\) slot=(\w+)/gm)].map((m) => ({
         date: m[1],

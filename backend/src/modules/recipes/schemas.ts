@@ -46,6 +46,8 @@ const READ_ONLY_RECIPE_KEYS = [
   'archived',
   'assumptions',
   'transcript',
+  'nutritionCoverage',
+  'nutritionSource',
 ];
 const READ_ONLY_INGREDIENT_KEYS = ['id', 'ingredientKey', 'quantityBase', 'baseUnit', 'product', 'productLinkConfirmed', 'costCents', 'notPurchased'];
 

@@ -232,6 +232,11 @@ export interface HouseholdSettings {
   plannerInstructions?: string;
   /** Mode économies par défaut pour la génération du menu (GenerateWeekRequest.economy). */
   economyMode?: boolean;
+  /**
+   * Préférences de qualité des produits (bio, Label Rouge, premier prix, MDD) ; absent = équilibre.
+   * Une mise à jour partielle est fusionnée avec les préférences existantes (null supprime une clé).
+   */
+  quality?: QualityPreferences;
 }
 
 export interface HouseholdDto {
@@ -469,6 +474,47 @@ export interface ProductSummary {
    * sinon priceCents. priceCents reste le prix en rayon.
    */
   effectivePriceCents?: number | null;
+  /** Gamme et labels de qualité, déduits de l'EAN, du libellé et du rayon (catalog/quality.ts). */
+  quality?: ProductQuality;
+}
+
+/**
+ * Gamme d'un produit : premier prix (Eco+) < marque distributeur (Marque Repère et ses gammes)
+ * < marque (marque nationale ou produit standard sans marque, ex. fruits et légumes en vrac)
+ * < haut de gamme (Nos Régions ont du Talent, Label Rouge, fermier, « Prestige »…).
+ */
+export type QualityTier = 'premier_prix' | 'mdd' | 'marque' | 'premium';
+
+/** Labels reconnus (« msc » : pêche ou aquaculture durable, MSC ou ASC ; « aop_igp » : AOP, AOC, IGP). */
+export type QualityLabel = 'bio' | 'label_rouge' | 'aop_igp' | 'fermier' | 'plein_air' | 'local' | 'msc';
+
+export interface ProductQuality {
+  tier: QualityTier;
+  /** Labels du produit, dans l'ordre bio, label_rouge, aop_igp, fermier, plein_air, msc, local. */
+  labels: QualityLabel[];
+  /** Marque E.Leclerc reconnue (« Marque Repère », « Eco+ », « Bio Village », « Délisse »…), absente sinon. */
+  brand?: string;
+  /** Marque du distributeur E.Leclerc (Marque Repère et ses gammes, Eco+, Bio Village, NRT). */
+  storeBrand?: boolean;
+}
+
+/** prix = le moins cher en caisse ; equilibre (défaut) = le moins cher sauf meilleure gamme à peine plus chère ; qualite = labels et haut de gamme favorisés (surcoût limité). */
+export type QualityPriority = 'prix' | 'equilibre' | 'qualite';
+
+/** Bio : jamais, pour les fruits et légumes, quand c'est possible (surcoût modéré), toujours (surcoût élevé accepté). */
+export type BioPreference = 'jamais' | 'fruits_legumes' | 'quand_possible' | 'toujours';
+
+/** Préférences de qualité du foyer pour le choix des produits (liens ingrédient → produit et courses). */
+export interface QualityPreferences {
+  priority: QualityPriority;
+  /** Absent : pas de préférence (le bio n'est ni recherché ni écarté). */
+  bio?: BioPreference;
+  /** Écarter les premiers prix (Eco+) dès qu'une autre gamme existe à prix raisonnable. */
+  avoidPremierPrix?: boolean;
+  /** Viandes et volailles : Label Rouge (à défaut fermier) de préférence. */
+  preferLabelRouge?: boolean;
+  /** Marque distributeur (Marque Repère, Bio Village…) de préférence aux marques nationales. */
+  preferMdd?: boolean;
 }
 
 export interface ProductDetail extends ProductSummary {
@@ -769,6 +815,13 @@ export interface RecipeDetail extends RecipeSummary {
   scaledCostCents: number | null;
   /** Part du coût chiffrée (0–1) : 1 = tous les ingrédients ont un prix. */
   costCoverage: number;
+  /**
+   * Couverture du calcul nutritionnel (0–1) : part du poids des ingrédients (hors eau et
+   * facultatifs) dont les valeurs sont connues ; 1 pour une valeur saisie sur la recette.
+   */
+  nutritionCoverage?: number;
+  /** Origine de `nutritionPerServing` : calcul d'après les ingrédients ou valeur saisie (Gemini, à la main). */
+  nutritionSource?: NutritionSource | null;
 }
 
 /** Brouillon produit par Gemini (dictée, texte libre, suggestion). Non enregistré. */
@@ -881,11 +934,60 @@ export interface MealDto {
   leftoverServings?: number;
   /** Repas « restes » : repas d'origine (même semaine), null si inconnu. */
   leftoversOf?: { mealId: Uuid; date: IsoDate; slot: MealSlot; recipe: RecipeSummary | null } | null;
+  /**
+   * Apports estimés d'une portion « adulte » (facteur 1) de la recette du repas (recette d'origine
+   * pour des restes) ; null sans recette ou si moins de 70 % du poids des ingrédients est chiffré.
+   */
+  nutrition?: MealNutrition | null;
+}
+
+/** Origine des valeurs nutritionnelles : calcul d'après les ingrédients, ou valeur saisie sur la recette. */
+export type NutritionSource = 'computed' | 'recipe';
+
+export interface MealNutrition {
+  /** Apports d'une portion adulte (kcal, protéines, glucides dont sucres, lipides dont saturés, fibres, sel en g). */
+  perPortion: Nutrition;
+  /** Part du poids des ingrédients dont les valeurs sont connues (0–1) ; 1 pour une valeur saisie. */
+  coverage: number;
+  source?: NutritionSource;
+}
+
+/** Apports estimés du jour pour une personne présente (repas chiffrés seulement). */
+export interface PersonDayNutrition {
+  personId: Uuid;
+  name: string;
+  /** Σ apports d'une portion × facteur de portion de la personne, sur les repas chiffrés du jour. */
+  kcal: number;
+  /** Besoins rapportés aux repas comptés : kcalPerDay × targetShare (arrondi à 10 kcal). */
+  kcalTarget: number;
+  proteins: number;
+  carbs: number;
+  sugars?: number;
+  fat: number;
+  saturatedFat?: number;
+  fiber: number;
+  salt: number;
+  /** Besoins estimés de la journée (profil de la personne). */
+  kcalPerDay?: number;
+  /** Part des besoins du jour couverte par les repas comptés (petit-déjeuner 0,25, midi 0,35, soir 0,30). */
+  targetShare?: number;
+  portionFactor?: number;
+  /** Repas chiffrés comptés. */
+  mealCount?: number;
+  /** Repas où la personne est présente sans valeurs connues (extérieur, libre, à planifier, recette non chiffrée). */
+  missingMeals?: number;
+}
+
+export interface DayNutrition {
+  /** Personnes actives présentes à au moins un repas chiffré du jour (ordre du foyer). */
+  perPerson: PersonDayNutrition[];
 }
 
 export interface WeekDayDto {
   date: IsoDate;
   meals: MealDto[]; // triés breakfast, lunch, dinner (uniquement les créneaux planifiés)
+  /** Apports du jour par personne (null si aucun repas chiffré ce jour-là). */
+  nutrition?: DayNutrition | null;
 }
 
 export interface WeekSummary {
@@ -912,6 +1014,13 @@ export interface WeekDetail extends WeekSummary {
   slots?: MealSlot[];
   /** Repas encore « à planifier » (créneau de recette sans recette). */
   toPlanCount?: number;
+  /**
+   * Réponse de POST /weeks/:start/generate uniquement : consignes comprises (résumés lisibles,
+   * ex. « viande à chaque repas », « poisson le vendredi ») et morceaux non compris (texte saisi).
+   * Aussi résumées dans `generationNotes` (« Consignes comprises : … »).
+   */
+  understoodInstructions?: string[];
+  ignoredInstructions?: string[];
 }
 
 export interface GenerateWeekRequest {
@@ -960,7 +1069,12 @@ export type SwapMode = 'other' | 'cheaper' | 'faster' | 'healthier' | 'use_expir
 
 export interface SwapMealRequest {
   mode: SwapMode;
+  /** Consigne du moment (« végétarien ») : prioritaire sur celles de la semaine et du foyer. */
   instructions?: string;
+  /** false : pas d'idée nouvelle de l'assistant IA (préchargement). Défaut : true. */
+  useAi?: boolean;
+  /** Recettes déjà proposées à ne plus proposer (« d'autres idées »). */
+  excludeRecipeIds?: Uuid[];
 }
 
 export interface SwapProposal {
@@ -969,6 +1083,12 @@ export interface SwapProposal {
   draft: RecipeDraft | null;
   reason: string;
   estimatedCostCents: number | null;
+  /**
+   * Apports d'une portion adulte de la recette proposée (même forme que `MealDto.nutrition`) ;
+   * absent si le serveur ne le calcule pas encore (le front se replie alors sur
+   * `RecipeDetail.nutritionPerServing` ou `draft.nutritionPerServing`).
+   */
+  nutrition?: MealNutrition | null;
 }
 
 export interface SkipMealRequest {
@@ -1075,6 +1195,12 @@ export interface ShoppingItemDto {
    * besoin pour moins cher en caisse (POST /shopping/items/:id/adopt-promo pour l'adopter) ; absent sinon.
    */
   promoAlternative?: ShoppingPromoAlternative | null;
+  /**
+   * Lignes « menu » : pourquoi ce produit a été choisi parmi les équivalents (« Bio, comme vous le
+   * préférez pour les fruits et légumes (+0,40 €) », « Le moins cher pour 600 g », « Votre produit
+   * pour cet ingrédient ») ; absent pour les lignes saisies ou générées avant ce champ.
+   */
+  choiceReason?: string;
 }
 
 /** Produit équivalent en promotion, moins cher en caisse pour le besoin de la ligne. */

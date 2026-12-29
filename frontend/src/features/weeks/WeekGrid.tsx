@@ -1,12 +1,16 @@
 import { useState, type DragEvent } from 'react';
+import { ChevronDown, Flame } from 'lucide-react';
 import type { IsoDate, MealDto, MealSlot, WeekDetail } from '@shared/api-types';
+import { DAY_INTAKE_STATUS, DayNutritionBar, dayIntakeStatus } from '@/features/nutrition';
+import { STATUS_FILL, STATUS_TEXT } from '@/features/nutrition/palette';
 import { cn } from '@/lib/cn';
 import { formatDateFr, formatEuros, NBSP, slotLabel } from '@/lib/format';
-import { useMediaQuery } from '@/lib/hooks';
+import { useLocalStorage, useMediaQuery } from '@/lib/hooks';
 import { slotEmoji, slotTone } from '@/lib/visual';
 import { toneText } from '@/components/ui';
 import { MealTile } from './MealCard';
 import { capitalize, hasContent, mealAt, mealTitle, type PersonLite } from './meta';
+import { daySummary } from './WeekNutrition';
 
 export interface WeekGridProps {
   week: WeekDetail;
@@ -27,7 +31,9 @@ export function WeekGrid({ week, slots, persons, today, onOpen, onToggleCooked, 
   const finePointer = useMediaQuery('(pointer: fine)');
   const [dragged, setDragged] = useState<MealDto | null>(null);
   const [over, setOver] = useState<string | null>(null);
+  const [showNutrition, setShowNutrition] = useLocalStorage('kourses-week-grid-nutrition', true);
   const cols = { gridTemplateColumns: `4.75rem repeat(7, minmax(0, 1fr))` };
+  const hasNutrition = week.days.some((d) => !!daySummary(d.nutrition));
 
   const canDrag = (m: MealDto) => finePointer && m.status === 'planned' && hasContent(m) && m.date >= today;
   const canDrop = (date: IsoDate, slot: MealSlot): boolean => {
@@ -71,6 +77,51 @@ export function WeekGrid({ week, slots, persons, today, onOpen, onToggleCooked, 
           );
         })}
       </div>
+
+      {hasNutrition && (
+        <div className="grid gap-2" style={cols} role="row">
+          <div role="rowheader" className="flex">
+            <button
+              type="button"
+              onClick={() => setShowNutrition(!showNutrition)}
+              aria-expanded={showNutrition}
+              aria-label={showNutrition ? 'Masquer les apports estimés de chaque jour' : 'Afficher les apports estimés de chaque jour'}
+              className="flex min-h-11 w-full flex-col items-center justify-center gap-0.5 rounded-2xl bg-surface-2/70 py-1.5 text-tomato-ink transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+            >
+              <Flame className="size-4" aria-hidden="true" />
+              <span className="text-[10.5px] font-bold tracking-[0.06em] uppercase">Apports</span>
+              <ChevronDown className={cn('size-3.5 text-ink-soft transition-transform duration-200', showNutrition && 'rotate-180')} aria-hidden="true" />
+            </button>
+          </div>
+          {week.days.map((d) => {
+            const summary = daySummary(d.nutrition);
+            const dayLabel = formatDateFr(d.date, 'day');
+            return (
+              <div key={d.date} role="cell" className={cn('flex min-w-0 items-center justify-center rounded-2xl px-1 py-1.5', d.date === today && 'bg-tomato-soft/40')}>
+                {!summary ? (
+                  <span className="text-xs text-ink-faint" aria-label={`${capitalize(dayLabel)} : pas de valeurs`}>
+                    —
+                  </span>
+                ) : showNutrition ? (
+                  <DayNutritionBar nutrition={d.nutrition} persons={persons} variant="compact" dayLabel={dayLabel} className="justify-center" />
+                ) : (
+                  <span className="inline-flex items-center gap-1.5" aria-label={`${capitalize(dayLabel)} : ${Math.round(summary.avg * 100)} % du besoin en moyenne`}>
+                    <span className="flex items-center gap-0.5" aria-hidden="true">
+                      {summary.lines.map((l) => (
+                        <span key={l.p.personId} className={cn('size-2 rounded-full', STATUS_FILL[DAY_INTAKE_STATUS[l.status].tone])} />
+                      ))}
+                    </span>
+                    <span className={cn('tabular text-[12px] font-bold', STATUS_TEXT[DAY_INTAKE_STATUS[dayIntakeStatus(summary.avg)].tone])} aria-hidden="true">
+                      {Math.round(summary.avg * 100)}
+                      {NBSP}%
+                    </span>
+                  </span>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {slots.map((slot) => (
         <div key={slot} className="grid gap-2" style={cols} role="row">

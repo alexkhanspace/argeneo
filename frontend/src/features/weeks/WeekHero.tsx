@@ -5,7 +5,8 @@ import { WeekPdfButton } from '@/components/pdf/PdfButtons';
 import { BudgetGauge, Button, Card, LinkButton, RingProgress } from '@/components/ui';
 import { cn } from '@/lib/cn';
 import { formatEuros, NBSP } from '@/lib/format';
-import { weekStats } from './meta';
+import { weekStats, type PersonLite } from './meta';
+import { WeekNutritionSummary, weekNutritionByPerson } from './WeekNutrition';
 
 export interface WeekHeroProps {
   week: WeekDetail;
@@ -17,6 +18,8 @@ export interface WeekHeroProps {
   onAbsences: () => void;
   /** Bandeau sous le contenu (absences de la semaine). */
   footer?: ReactNode;
+  /** Personnes du foyer : moyenne des apports de la semaine de chacun (avatars). */
+  persons?: PersonLite[];
 }
 
 function StatLine({ icon, value, label, className }: { icon: ReactNode; value: ReactNode; label: ReactNode; className?: string }) {
@@ -32,7 +35,7 @@ function StatLine({ icon, value, label, className }: { icon: ReactNode; value: R
 }
 
 /** Bandeau de la semaine : jauge de budget (cliquable), compteurs, actions principales. */
-export function WeekHero({ week, advice, past, onGenerate, onEditBudget, onAbsences, footer }: WeekHeroProps) {
+export function WeekHero({ week, advice, past, onGenerate, onEditBudget, onAbsences, footer, persons }: WeekHeroProps) {
   const stats = weekStats(week);
   const estimated = week.estimatedCostCents ?? 0;
   const ratio = stats.total ? stats.planned / stats.total : 0;
@@ -99,6 +102,11 @@ export function WeekHero({ week, advice, past, onGenerate, onEditBudget, onAbsen
           </div>
         </div>
       </div>
+      {persons && weekNutritionByPerson(week).length > 0 && (
+        <div className="relative border-t border-line/70 px-4 pt-3.5 pb-4 sm:px-5">
+          <WeekNutritionSummary week={week} persons={persons} />
+        </div>
+      )}
       {footer && <div className="relative border-t border-line/70 bg-surface/50 px-4 py-2.5 sm:px-5">{footer}</div>}
     </Card>
   );

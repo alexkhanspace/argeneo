@@ -12,6 +12,7 @@ import { PageLoader } from '@/components/layout/PageLoader';
 import { Avatar, Badge, Button, Card, CardDescription, CardHeader, EmptyState, LinkButton, Logo, PageHeader, Section, Switch, ThemeToggle } from '@/components/ui';
 import { SETTINGS_DEFAULTS } from '@/features/foyer/constants';
 import { HouseholdPreferencesCard } from '@/features/foyer/HouseholdPreferencesCard';
+import { QualityPreferencesCard } from '@/features/catalog/QualityPreferencesCard';
 
 /** Déconnexion : vide les caches hors ligne de l'API (`kourses-api*`), ferme la session, renvoie à la connexion. */
 function useLogoutFlow() {
@@ -77,7 +78,7 @@ function EconomyModeCard({ household }: { household: HouseholdDto }) {
   );
 }
 
-/** Page « Réglages » : compte, préférences du foyer (dont le mode économies), thème, assistant IA, catalogue, à propos. */
+/** Page « Réglages » : compte, préférences du foyer (dont le mode économies), qualité des produits, thème, assistant IA, catalogue, à propos. */
 export default function SettingsPage() {
   const me = useMe();
   const household = useHousehold();
@@ -128,6 +129,10 @@ export default function SettingsPage() {
       <Section title="Préférences du foyer" icon="🍳" description="Elles guident l’assistant lorsqu’il compose les menus et la liste de courses.">
         <HouseholdPreferencesCard household={household.data} />
         <EconomyModeCard household={household.data} />
+      </Section>
+
+      <Section title="Qualité des produits" icon="🌿" description="Bio, Label Rouge, marques distributeur : vos exigences pour les produits de la liste de courses.">
+        <QualityPreferencesCard household={household.data} />
       </Section>
 
       <Section title="Apparence" icon="🎨">

@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Replace, Trash2, Unlink } from 'lucide-react';
+import { Replace, Scale, Trash2, Unlink } from 'lucide-react';
 import type { RayonCode, ShoppingItemDto, UpdateShoppingItemRequest } from '@shared/api-types';
 import { useReference } from '@/api/queries/reference';
 import { ProductThumb } from '@/components/catalog/ProductThumb';
+import { QualityBadges } from '@/components/catalog/QualityBadges';
 import { Button, Dialog, Field, Input, NumberStepper, Price, Select, Switch, Textarea } from '@/components/ui';
 import { normalizeLabel } from './model';
 
@@ -70,6 +71,13 @@ function EditForm({ item, focus, onClose, onSave, onReplace, onRemoveProduct, on
           <p className="text-xs font-bold tracking-wide text-ink-soft uppercase">{item.product ? 'Produit choisi' : 'Aucun produit du catalogue'}</p>
           <p className="line-clamp-2 text-[15px] font-semibold text-ink">{item.product?.label ?? 'Prix inconnu tant qu’aucun produit n’est associé.'}</p>
           {item.product && <Price cents={item.priceCents} size="sm" empty="Prix ?" />}
+          {item.product && <QualityBadges quality={item.product.quality} size="xs" className="mt-1" />}
+          {item.product && item.choiceReason && (
+            <p className="mt-1 flex items-start gap-1 text-[12px] leading-snug text-ink-soft">
+              <Scale className="mt-px size-3.5 shrink-0" aria-hidden="true" />
+              <span className="min-w-0 break-words">{item.choiceReason}</span>
+            </p>
+          )}
         </div>
       </div>
       <div className="flex flex-wrap gap-2">

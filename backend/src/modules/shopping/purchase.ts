@@ -1,5 +1,17 @@
 import type { BaseUnit, ProductSummary, UnitCode } from '@shared/api-types';
-import { convertBase, packagesFor, round, type PackInfo } from '../../domain/units';
+import { formatEurosFr } from '../../domain/budget';
+import { convertBase, formatBaseQuantity, packagesFor, round, type PackInfo } from '../../domain/units';
+import {
+  bioPreferenceScope,
+  classifyQuality,
+  isMeatOrPoultry,
+  LABEL_NAMES,
+  MAX_QUALITY_EXTRA_CENTS,
+  qualityBonus,
+  taggedQualityPrefs,
+  type QualityBonus,
+  type ResolvedQualityPrefs,
+} from '../catalog/quality';
 import { gramsPerPieceFor } from '../recipes/ingredients';
 import { effectiveGramsPerPiece, effectivePack, herbPieceGrams } from '../recipes/pricing';
 
@@ -14,10 +26,16 @@ import { effectiveGramsPerPiece, effectivePack, herbPieceGrams } from '../recipe
  *     immédiate et remise par lot comprises) ; à ±5 % près, le moins cher au kilo l'emporte. Un lien
  *     confirmé par le foyer n'est jamais remplacé (consolidate.ts).
  *
+ * Préférences de qualité du foyer (catalog/quality.ts, réglage `quality`) : chaque produit reçoit un
+ * bonus (surcoût accepté : bio pour les fruits et légumes, Label Rouge pour les viandes, premier prix
+ * évité…) ; le produit retenu minimise « montant en caisse / (1 + bonus) », dans la limite d'un
+ * surcoût maximal par ligne. Sans préférences (listes non marquées par findEquivalentProducts, tests),
+ * le choix est celui du prix seul. Le choix est expliqué (`PurchaseOption.reason`).
+ *
  *   linePrice(product, packages)            prix d'un conditionnement et total (remise par lot comprise)
  *   packFor(product, displayUnit, baseUnit) conditionnement qui sert à compter les paquets
  *   purchaseOption(need, product)           paquets et montant en caisse d'un produit pour un besoin
- *   choosePurchase(need, current, cands)    produit le moins cher en caisse (départage au kilo)
+ *   choosePurchase(need, current, cands, prefs?)  produit retenu (prix en caisse, préférences de qualité) et raison
  *   promoAlternative(need, current, cands)  produit équivalent en promotion, moins cher en caisse
  *   promoSavingCents(product, packages, estimatedCents)  économie due à la promotion du produit
  *   leftoverBase(...)                       reste après les repas (paquets × contenance − besoin)
@@ -99,6 +117,8 @@ export interface PurchaseOption {
   purchasedQty: number;
   /** Prix payé pour 1000 unités de base achetées (kilo, litre, 1000 pièces) : départage. */
   paidPerThousand: number;
+  /** choosePurchase : pourquoi ce produit (« Le moins cher pour 600 g », « Bio, comme vous le préférez… »). */
+  reason?: string;
 }
 
 /** Produit vendu à l'unité au poids (« Poulet entier 1,3 kg ») : un paquet = une pièce si son poids est à ±35 % de l'estimation. */
@@ -173,6 +193,8 @@ export interface PurchaseInfo {
   herbKey: string | null;
   /** Besoin compté en pièces : nombre de pièces pour le besoin de la ligne, poids propre à l'ingrédient. */
   pieces: { count: number; gramsPerPiece: number | null } | null;
+  /** Raison du choix du produit (PurchaseOption.reason, CONFIRMED_CHOICE_REASON), affichée sur la ligne. */
+  choiceReason?: string | null;
 }
 
 /** Lecture prudente d'un `purchase_info` enregistré (null si absent ou illisible). */
@@ -181,6 +203,7 @@ export function readPurchaseInfo(v: unknown): PurchaseInfo | null {
   const o = v as Partial<PurchaseInfo>;
   const num = (x: unknown): number | null => (typeof x === 'number' && Number.isFinite(x) ? x : null);
   const pieces = o.pieces && typeof o.pieces === 'object' && num(o.pieces.count) != null ? { count: num(o.pieces.count) as number, gramsPerPiece: num(o.pieces.gramsPerPiece) } : null;
+  const reason = typeof o.choiceReason === 'string' ? o.choiceReason.trim().slice(0, 300) : '';
   return {
     productId: num(o.productId),
     candidateIds: Array.isArray(o.candidateIds) ? o.candidateIds.filter((x): x is number => Number.isSafeInteger(x) && x > 0) : [],
@@ -190,6 +213,7 @@ export function readPurchaseInfo(v: unknown): PurchaseInfo | null {
     displayUnit: typeof o.displayUnit === 'string' ? (o.displayUnit as UnitCode) : null,
     herbKey: typeof o.herbKey === 'string' ? o.herbKey : null,
     pieces,
+    ...(reason ? { choiceReason: reason } : {}),
   };
 }
 
@@ -233,27 +257,154 @@ function uniqueProducts(current: ProductSummary, candidates: readonly ProductSum
   return out;
 }
 
+/** Raison d'une ligne dont le produit est celui choisi par le foyer (lien confirmé, jamais remplacé). */
+export const CONFIRMED_CHOICE_REASON = 'Votre produit pour cet ingrédient';
+
+/** « 600 g », « 1,5 kg », « 75 cl », « 3 pièces ». */
+function needText(qty: number, unit: BaseUnit): string {
+  if (unit === 'piece') {
+    const n = String(round(qty, qty < 10 ? 2 : 0)).replace('.', ',');
+    return `${n}\u00a0pièce${qty > 1 ? 's' : ''}`;
+  }
+  return formatBaseQuantity(qty, unit).replace(' ', '\u00a0');
+}
+
+interface ScoredOption {
+  o: PurchaseOption;
+  q: QualityBonus;
+  /** Bonus retenu (0 si le surcoût dépasse la limite par ligne). */
+  bonus: number;
+  /** Montant en caisse corrigé des préférences : estimatedCents / (1 + bonus). */
+  adjusted: number;
+}
+
+function isCheaperRaw(a: PurchaseOption, b: PurchaseOption): number {
+  return a.estimatedCents - b.estimatedCents || a.paidPerThousand - b.paidPerThousand || a.product.id - b.product.id;
+}
+
+/** Phrase d'une préférence explicite satisfaite par le produit retenu. */
+function preferenceSentence(s: ScoredOption, prefs: ResolvedQualityPrefs): string | null {
+  switch (s.q.reason) {
+    case 'bio':
+      return bioPreferenceScope(prefs, s.o.product) === 'fruits_legumes'
+        ? 'Bio, comme vous le préférez pour les fruits et légumes'
+        : 'Bio, comme vous le préférez';
+    case 'label_rouge':
+      return 'Label Rouge, comme vous le préférez pour les viandes et volailles';
+    case 'fermier':
+      return 'Fermier, à défaut de Label Rouge';
+    case 'mdd':
+      return `${s.o.product.quality?.brand ?? 'Marque distributeur'}, comme vous le préférez`;
+    default:
+      return null;
+  }
+}
+
+/** Préférence explicite non satisfaite par le produit retenu : « Pas de bio disponible », « le bio coûtait 3 € de plus ». */
+function unmetPreference(chosen: ScoredOption, all: ScoredOption[], prefs: ResolvedQualityPrefs): string | null {
+  const q = (p: ProductSummary) => p.quality ?? classifyQuality(p);
+  const product = chosen.o.product;
+  const bioScope = bioPreferenceScope(prefs, product);
+  if (bioScope && !q(product).labels.includes('bio')) {
+    const bio = all.filter((s) => q(s.o.product).labels.includes('bio')).sort((a, b) => isCheaperRaw(a.o, b.o))[0];
+    return bio
+      ? `le bio coûtait ${formatEurosFr(bio.o.estimatedCents - chosen.o.estimatedCents)} de plus`
+      : 'pas de version bio disponible';
+  }
+  if (prefs.preferLabelRouge && isMeatOrPoultry(product) && !q(product).labels.includes('label_rouge')) {
+    const lr = all.filter((s) => q(s.o.product).labels.includes('label_rouge')).sort((a, b) => isCheaperRaw(a.o, b.o))[0];
+    return lr
+      ? `le Label Rouge coûtait ${formatEurosFr(lr.o.estimatedCents - chosen.o.estimatedCents)} de plus`
+      : 'pas de Label Rouge disponible';
+  }
+  return null;
+}
+
+function capitalizeFirst(s: string): string {
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+/** Raison du choix parmi les options chiffrées (texte de la ligne de courses). */
+function explainChoice(chosen: ScoredOption, all: ScoredOption[], need: PurchaseNeed, prefs: ResolvedQualityPrefs | null): string {
+  const qty = needText(chosen.o.lineQty, need.unit);
+  if (all.length === 1) {
+    const unmet = prefs ? unmetPreference(chosen, all, prefs) : null;
+    const sentence = prefs ? preferenceSentence(chosen, prefs) : null;
+    if (sentence) return sentence;
+    return unmet ? `Seul produit équivalent trouvé (${unmet})` : 'Seul produit équivalent trouvé';
+  }
+  const cheapest = [...all].sort((a, b) => isCheaperRaw(a.o, b.o))[0];
+  const extra = chosen.o.estimatedCents - cheapest.o.estimatedCents;
+  const sentence = prefs ? preferenceSentence(chosen, prefs) : null;
+  if (extra <= 0) {
+    if (sentence) return `${sentence}, et le moins cher pour ${qty}`;
+    const unmet = prefs ? unmetPreference(chosen, all, prefs) : null;
+    return unmet ? `Le moins cher pour ${qty} (${unmet})` : `Le moins cher pour ${qty}`;
+  }
+  const plus = `+${formatEurosFr(extra)}`;
+  if (sentence) return `${sentence} (${plus})`;
+  const cq = cheapest.o.product.quality ?? classifyQuality(cheapest.o.product);
+  const q = chosen.o.product.quality ?? classifyQuality(chosen.o.product);
+  const labels = q.labels.map((l) => LABEL_NAMES[l]);
+  if (prefs?.avoidPremierPrix && cq.tier === 'premier_prix' && q.tier !== 'premier_prix') {
+    return labels.length
+      ? `${labels.join(', ')} plutôt que le premier prix, comme vous le préférez (${plus})`
+      : `Premier prix écarté, comme vous le préférez (${plus})`;
+  }
+  if (prefs && chosen.bonus > cheapest.bonus) {
+    if (prefs.priority === 'qualite') {
+      const what = labels.length ? labels.join(', ') : q.tier === 'premium' ? 'haut de gamme' : q.tier === 'premier_prix' ? 'gamme supérieure' : 'meilleure gamme';
+      return `Qualité privilégiée : ${what} (${plus})`;
+    }
+    if (cq.tier === 'premier_prix' && q.tier !== 'premier_prix' && !labels.length) return `Mieux que le premier prix pour ${formatEurosFr(extra)} de plus`;
+    return `${labels.length ? labels.join(', ') : 'Meilleure gamme'} pour ${formatEurosFr(extra)} de plus`;
+  }
+  // Départage à 5 % près : le moins cher au kilo (au litre, à la pièce).
+  const per = need.unit === 'g' ? 'au kilo' : need.unit === 'ml' ? 'au litre' : 'à la pièce';
+  return capitalizeFirst(`le moins cher ${per} pour ${qty} (${plus})`);
+}
+
 /**
- * Produit à acheter pour couvrir le besoin : parmi `current` (produit lié) et ses équivalents,
- * celui qui coûte le moins en caisse ; à ±5 % près (PURCHASE_TIE_RATIO), le moins cher au kilo
- * (prix payé), puis le produit lié. null si le produit lié lui-même n'est pas chiffrable (contenance
- * inconnue) : il est alors conservé tel quel.
+ * Produit à acheter pour couvrir le besoin : parmi `current` (produit lié) et ses équivalents, celui
+ * qui coûte le moins en caisse ; à ±5 % près (PURCHASE_TIE_RATIO), le moins cher au kilo (prix payé),
+ * puis le produit lié. Avec des préférences de qualité (`prefs`, par défaut celles attachées à la liste
+ * par findEquivalentProducts), le montant en caisse est corrigé du bonus de chaque produit
+ * (catalog/quality.ts : montant / (1 + bonus)), un bonus positif étant ignoré au-delà d'un surcoût de
+ * MAX_QUALITY_EXTRA_CENTS par ligne ; à 5 % près, le plus fort bonus l'emporte. L'option retenue porte
+ * sa raison (`reason`). null si le produit lié lui-même n'est pas chiffrable (contenance inconnue) : il
+ * est alors conservé tel quel.
  */
-export function choosePurchase(need: PurchaseNeed, current: ProductSummary, candidates: readonly ProductSummary[]): PurchaseOption | null {
+export function choosePurchase(
+  need: PurchaseNeed,
+  current: ProductSummary,
+  candidates: readonly ProductSummary[],
+  prefsArg?: ResolvedQualityPrefs | null,
+): PurchaseOption | null {
+  const prefs = prefsArg === undefined ? taggedQualityPrefs(candidates) : prefsArg;
   const options = uniqueProducts(current, candidates)
     .map((p) => purchaseOption(need, p))
     .filter((o): o is PurchaseOption => o != null);
   if (!options.length || options[0].product.id !== current.id) return null;
   const min = Math.min(...options.map((o) => o.estimatedCents));
-  const near = options.filter((o) => o.estimatedCents <= min * (1 + PURCHASE_TIE_RATIO) + 1e-9);
+  const none: QualityBonus = { bonus: 0, explicit: 0, reason: null };
+  const scored: ScoredOption[] = options.map((o) => {
+    const q = prefs ? qualityBonus(o.product, prefs) : none;
+    const limit = q.explicit > 0 ? MAX_QUALITY_EXTRA_CENTS.explicit : MAX_QUALITY_EXTRA_CENTS.priority;
+    const bonus = q.bonus > 0 && o.estimatedCents - min > limit ? 0 : q.bonus;
+    return { o, q, bonus, adjusted: o.estimatedCents / (1 + bonus) };
+  });
+  const minAdjusted = Math.min(...scored.map((s) => s.adjusted));
+  const near = scored.filter((s) => s.adjusted <= minAdjusted * (1 + PURCHASE_TIE_RATIO) + 1e-9);
   near.sort(
     (a, b) =>
-      a.paidPerThousand - b.paidPerThousand ||
-      a.estimatedCents - b.estimatedCents ||
-      Number(b.product.id === current.id) - Number(a.product.id === current.id) ||
-      a.product.id - b.product.id,
+      b.bonus - a.bonus ||
+      a.o.paidPerThousand - b.o.paidPerThousand ||
+      a.o.estimatedCents - b.o.estimatedCents ||
+      Number(b.o.product.id === current.id) - Number(a.o.product.id === current.id) ||
+      a.o.product.id - b.o.product.id,
   );
-  return near[0];
+  const chosen = near[0];
+  return { ...chosen.o, reason: explainChoice(chosen, scored, need, prefs) };
 }
 
 // =============================================================================
@@ -291,19 +442,24 @@ export interface PromoAlternative {
  * Produit équivalent EN PROMOTION active qui couvre le besoin pour moins cher en caisse que le
  * produit actuel (au moins PROMO_MIN_SAVING_CENTS) : la plus forte économie, puis le moins cher au
  * kilo. null si aucun, ou si le produit actuel n'est pas chiffrable. `only` : n'examiner que ce produit.
+ * `prefs` (par défaut celles attachées à la liste) : un produit qui perd une préférence explicite du
+ * foyer satisfaite par le produit actuel (bio, Label Rouge, MDD demandés) n'est pas proposé.
  */
 export function promoAlternative(
   need: PurchaseNeed,
   current: ProductSummary,
   candidates: readonly ProductSummary[],
-  opts: { only?: number } = {},
+  opts: { only?: number; prefs?: ResolvedQualityPrefs | null } = {},
 ): PromoAlternative | null {
   const cur = purchaseOption(need, current);
   if (!cur) return null;
+  const prefs = opts.prefs === undefined ? taggedQualityPrefs(candidates) : opts.prefs;
+  const kept = prefs ? qualityBonus(current, prefs).explicit : 0;
   let best: PromoAlternative | null = null;
   for (const p of uniqueProducts(current, candidates).slice(1)) {
     if (opts.only != null && p.id !== opts.only) continue;
     if (!hasPromoDeal(p)) continue;
+    if (prefs && kept > 0 && qualityBonus(p, prefs).explicit < kept) continue;
     const o = purchaseOption(need, p);
     if (!o) continue;
     const saving = cur.estimatedCents - o.estimatedCents;

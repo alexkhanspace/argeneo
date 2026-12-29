@@ -222,6 +222,23 @@ describe('generateJson — replis de schéma', () => {
     expect(calls[2].body.generationConfig.responseJsonSchema).toBeUndefined();
   });
 
+  it('thinking « low » : thinkingConfig envoyé, puis abandonné si l’API le refuse', async () => {
+    const { fetchImpl, calls } = fakeFetch([
+      apiError(400, 'Invalid JSON payload received. Unknown name "thinkingLevel" at \'generation_config.thinking_config\': Cannot find field.', 'INVALID_ARGUMENT'),
+      textReply('{"name":"Pot-au-feu","servings":6}'),
+      textReply('{"name":"Blanquette","servings":6}'),
+    ]);
+    const { client } = makeClient(fetchImpl);
+    expect(await client.generateJson({ label: 'week.generate', parts: 'Menu', schema: RecipeSchema, validate: Recipe.parse, thinking: 'low' })).toEqual({
+      name: 'Pot-au-feu',
+      servings: 6,
+    });
+    expect(calls[0].body.generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'low' });
+    expect(calls[1].body.generationConfig.thinkingConfig).toBeUndefined();
+    await client.generateJson({ label: 'week.generate', parts: 'Menu', schema: RecipeSchema, thinking: 'low' });
+    expect(calls[2].body.generationConfig.thinkingConfig).toBeUndefined();
+  });
+
   it('se replie en dernier recours sans schéma (décrit dans le prompt)', async () => {
     const { fetchImpl, calls } = fakeFetch([
       apiError(400, 'Invalid JSON payload received. Unknown name "responseJsonSchema" at \'generation_config\': Cannot find field.', 'INVALID_ARGUMENT'),
@@ -581,5 +598,15 @@ describe('échéance globale par appel (deadlineMs)', () => {
     const { fetchImpl } = fakeFetch([textReply('{"name":"Soupe","servings":2}')]);
     const { client } = makeClient(fetchImpl);
     await expect(client.generateJson({ label: 'x', parts: 'x', schema: RecipeSchema, deadlineMs: 5_000 })).resolves.toEqual({ name: 'Soupe', servings: 2 });
+  });
+});
+
+describe('thinkingConfigFor', () => {
+  it('Gemini 3.x : thinkingLevel ; 2.5 flash : petit budget ; autres : rien', async () => {
+    const { thinkingConfigFor } = await import('./rest');
+    expect(thinkingConfigFor('gemini-3.5-flash', 'low')).toEqual({ thinkingLevel: 'low' });
+    expect(thinkingConfigFor('publishers/google/models/gemini-3-pro', 'low')).toEqual({ thinkingLevel: 'low' });
+    expect(thinkingConfigFor('gemini-2.5-flash', 'low')).toEqual({ thinkingBudget: 1024 });
+    expect(thinkingConfigFor('gemini-2.0-flash', 'low')).toBeNull();
   });
 });

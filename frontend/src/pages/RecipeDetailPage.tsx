@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { MotionConfig, motion } from 'motion/react';
 import { toast } from 'sonner';
 import { ArrowLeft, ChefHat, Copy, MoreHorizontal, Pencil, RefreshCw, RotateCcw, Trash2 } from 'lucide-react';
-import type { RecipeDetail } from '@shared/api-types';
+import type { MealSlot, RecipeCourse, RecipeDetail } from '@shared/api-types';
 import { ApiError, errorMessage } from '@/api/client';
 import { useAuthStatus } from '@/api/queries/auth';
 import { usePersons } from '@/api/queries/household';
@@ -15,7 +15,8 @@ import { formatMinutes, NBSP } from '@/lib/format';
 import { COURSE_BY_CODE, DIFFICULTY_LABEL, ORIGIN_LABEL, SLOT_OPTIONS } from '@/features/recipes/constants';
 import { CookingMode } from '@/features/recipes/detail/CookingMode';
 import { IngredientsSection } from '@/features/recipes/detail/IngredientsSection';
-import { AllergenFacts, HistoryCard, NutritionFacts } from '@/features/recipes/detail/RecipeFacts';
+import { NutritionBadge, NutritionPanel } from '@/features/nutrition';
+import { AllergenFacts, HistoryCard } from '@/features/recipes/detail/RecipeFacts';
 import { RecipeHeroMedia } from '@/features/recipes/detail/RecipeHeroMedia';
 import { ServingsCostCard } from '@/features/recipes/detail/ServingsCostCard';
 import { StepsSection } from '@/features/recipes/detail/StepsSection';
@@ -25,6 +26,15 @@ import { FavoriteButton } from '@/features/recipes/FavoriteButton';
 import { quoted } from '@/features/recipes/format';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const NUTRITION_ANCHOR = 'valeurs-nutritionnelles';
+/** Plats qui ne font pas un repas à eux seuls : pas de jugement « léger / copieux ». */
+const PARTIAL_COURSES: RecipeCourse[] = ['dessert', 'starter', 'side', 'snack'];
+
+/** Créneau de référence d'une recette pour le repère d'énergie (null : repas principal). */
+function nutritionSlot(recipe: RecipeDetail): MealSlot | null {
+  if (recipe.course === 'breakfast') return 'breakfast';
+  return recipe.mealSlots.length === 1 ? recipe.mealSlots[0] : null;
+}
 
 /** Page « Recette » : photo, portions et coût, ingrédients chiffrés, étapes, mode cuisine. */
 export default function RecipeDetailPage() {
@@ -102,7 +112,11 @@ function RecipeView({ recipe, servings, onServingsChange, updating }: RecipeView
   const persons = usePersons();
   const status = useAuthStatus();
   const aiReady = status.data?.geminiConfigured ?? false;
-  const householdSize = persons.data ? persons.data.filter((p) => p.isActive).length || null : null;
+  const activePersons = persons.data?.filter((p) => p.isActive) ?? [];
+  const householdSize = persons.data ? activePersons.length || null : null;
+  const fullMeal = !PARTIAL_COURSES.includes(recipe.course);
+  const slot = nutritionSlot(recipe);
+  const scrollToNutrition = () => document.getElementById(NUTRITION_ANCHOR)?.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
   const progress = useStepProgress(recipe.id, recipe.steps.length);
   const [cooking, setCooking] = useState(false);
 
@@ -259,8 +273,15 @@ function RecipeView({ recipe, servings, onServingsChange, updating }: RecipeView
             ))}
           </dl>
 
-          {(recipe.tags.length > 0 || recipe.mealSlots.length > 0) && (
+          {(recipe.tags.length > 0 || recipe.mealSlots.length > 0 || recipe.nutritionPerServing) && (
             <ul className="mt-4 flex flex-wrap gap-1.5" aria-label="Mots-clés et moments">
+              {recipe.nutritionPerServing && (
+                <li className="contents">
+                  <button type="button" onClick={scrollToNutrition} className="rounded-full transition-transform active:scale-[0.96]" aria-label="Voir les valeurs nutritionnelles">
+                    <NutritionBadge value={recipe.nutritionPerServing} coverage={recipe.nutritionCoverage} slot={slot} size="md" showProteins tone={fullMeal ? 'auto' : 'neutral'} />
+                  </button>
+                </li>
+              )}
               {SLOT_OPTIONS.filter((s) => recipe.mealSlots.includes(s.value)).map((s) => (
                 <li key={s.value} className="inline-flex h-7 items-center gap-1 rounded-full bg-blueberry-soft px-2.5 text-[13px] font-semibold text-blueberry-ink">
                   <span aria-hidden="true">{s.emoji}</span>
@@ -294,9 +315,18 @@ function RecipeView({ recipe, servings, onServingsChange, updating }: RecipeView
       <div className="mt-8 grid gap-8 sm:mt-10 lg:grid-cols-[minmax(0,5fr)_minmax(0,6fr)] lg:gap-10">
         <div className="min-w-0 space-y-6">
           <IngredientsSection ingredients={recipe.ingredients} servings={recipe.scaledServings} updating={updating} />
+          <NutritionPanel
+            id={NUTRITION_ANCHOR}
+            nutrition={recipe.nutritionPerServing}
+            coverage={recipe.nutritionCoverage}
+            source={recipe.nutritionSource}
+            servings={recipe.scaledServings}
+            slot={slot}
+            showLevel={fullMeal}
+            persons={activePersons.length > 1 ? activePersons : undefined}
+          />
           <Card>
             <AllergenFacts recipe={recipe} />
-            <NutritionFacts recipe={recipe} className="mt-4" />
           </Card>
         </div>
         <div className="min-w-0 space-y-6">

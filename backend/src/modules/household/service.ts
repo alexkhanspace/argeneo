@@ -1,12 +1,26 @@
 import crypto from 'node:crypto';
 import { z } from 'zod';
-import type { BudgetAdvice, HouseholdDto, HouseholdSettings, IsoDate, MealSlot, PriceSource, UserDto, Uuid } from '@shared/api-types';
+import type {
+  BioPreference,
+  BudgetAdvice,
+  HouseholdDto,
+  HouseholdSettings,
+  IsoDate,
+  MealSlot,
+  PriceSource,
+  QualityPreferences,
+  QualityPriority,
+  UserDto,
+  Uuid,
+} from '@shared/api-types';
 import type { Queryable } from '../../db/pool';
 import { MEAL_SLOT_ORDER } from '../../domain/reference';
 import { BUDGET_LEVELS, computeBudgetAdvice, type BudgetLevel } from '../../domain/budget';
 import { addDays, mondayOf, todayParis } from '../../lib/dates';
 import { notFound } from '../../lib/errors';
+import { BIO_PREFERENCES, QUALITY_PRIORITIES, qualitySignature } from '../catalog/quality';
 import { activePortionFactors } from '../persons/service';
+import { resetAutomaticLinks } from '../recipes/matching';
 
 /** Code d'invitation lisible (sans 0/O/1/I). */
 export function newInviteCode(): string {
@@ -85,6 +99,30 @@ const objectErrorMap =
     return { message: ctx.defaultError };
   };
 
+/**
+ * Préférences de qualité des produits (fusionnées avec les préférences existantes ; null supprime
+ * une clé, `quality: null` revient aux valeurs par défaut).
+ */
+const QualityPatchSchema = z
+  .object(
+    {
+      priority: z.enum(QUALITY_PRIORITIES as [QualityPriority, ...QualityPriority[]], {
+        errorMap: () => ({ message: 'prix, equilibre ou qualite attendu' }),
+      }),
+      bio: z
+        .enum(BIO_PREFERENCES as [BioPreference, ...BioPreference[]], {
+          errorMap: () => ({ message: 'jamais, fruits_legumes, quand_possible ou toujours attendu' }),
+        })
+        .nullable(),
+      avoidPremierPrix: bool().nullable(),
+      preferLabelRouge: bool().nullable(),
+      preferMdd: bool().nullable(),
+    },
+    { errorMap: objectErrorMap('réglage de qualité', 'réglages de qualité') },
+  )
+  .partial()
+  .strict();
+
 const settingsShape = {
   weekdayMaxMinutes: intIn(5, 600, ' min').nullable(),
   weekendMaxMinutes: intIn(5, 600, ' min').nullable(),
@@ -104,6 +142,7 @@ const settingsShape = {
     .max(MAX_PLANNER_INSTRUCTIONS, `${MAX_PLANNER_INSTRUCTIONS} caractères maximum`)
     .nullable()
     .transform((v) => (v ? v : null)),
+  quality: QualityPatchSchema.nullable(),
 };
 
 /**
@@ -151,13 +190,36 @@ export async function updateHousehold(db: Queryable, householdId: Uuid, patch: V
   if (patch.weeklyBudgetCents !== undefined) set('weekly_budget_cents', patch.weeklyBudgetCents);
   if (patch.priceSource !== undefined) set('price_source', patch.priceSource);
   if (patch.mealSlots !== undefined) set('meal_slots', patch.mealSlots, 'text[]');
-  if (patch.settings !== undefined && Object.keys(patch.settings).length > 0) {
-    params.push(JSON.stringify(patch.settings));
+  let qualityBefore: string | null = null;
+  let settingsPatch = patch.settings;
+  if (settingsPatch?.quality !== undefined) {
+    const row = await db.maybeOne<{ quality: Partial<QualityPreferences> | null }>(`SELECT settings->'quality' AS quality FROM households WHERE id = $1`, [householdId]);
+    if (!row) throw notFound('Foyer introuvable.');
+    qualityBefore = qualitySignature(row.quality);
+    settingsPatch = { ...settingsPatch, quality: mergeQuality(row.quality, settingsPatch.quality) };
+  }
+  if (settingsPatch !== undefined && Object.keys(settingsPatch).length > 0) {
+    params.push(JSON.stringify(settingsPatch));
     sets.push(`settings = jsonb_strip_nulls(settings || $${params.length}::jsonb)`);
   }
   if (sets.length === 0) return;
   const n = await db.exec(`UPDATE households SET ${sets.join(', ')}, updated_at = now() WHERE id = $1`, params);
   if (n === 0) throw notFound('Foyer introuvable.');
+  // Préférences de qualité modifiées : les liens ingrédient → produit automatiques (non confirmés)
+  // sont recalculés à la prochaine recherche, selon les nouvelles préférences.
+  if (qualityBefore != null && qualityBefore !== qualitySignature(settingsPatch?.quality ?? null)) {
+    await resetAutomaticLinks(db, householdId);
+  }
+}
+
+type QualityPatch = z.infer<typeof QualityPatchSchema>;
+
+/** Préférences de qualité fusionnées (null = valeurs par défaut) ; la priorité est toujours renseignée. */
+export function mergeQuality(existing: Partial<QualityPreferences> | null | undefined, patch: QualityPatch | null | undefined): QualityPreferences | null {
+  if (patch === null) return null;
+  const merged: Record<string, unknown> = { priority: 'equilibre', ...(existing && typeof existing === 'object' ? existing : {}), ...(patch ?? {}) };
+  for (const [k, v] of Object.entries(merged)) if (v === null || v === undefined) delete merged[k];
+  return merged as unknown as QualityPreferences;
 }
 
 /** Génère un nouveau code d'invitation (l'ancien ne fonctionne plus). */

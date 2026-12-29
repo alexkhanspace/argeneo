@@ -450,7 +450,9 @@ describe('génération avec Gemini (FakeGemini)', () => {
     expect(res.statusCode).toBe(200);
     const w: WeekDetail = res.json();
     expect(w.generatedBy).toBe('gemini');
-    expect(w.generationNotes).toBe('Une semaine variée et économique.');
+    // Notes de Gemini, puis les consignes comprises par Kourses.
+    expect(w.generationNotes).toBe('Une semaine variée et économique. Consignes comprises\u00a0: plus de légumes.');
+    expect(w.understoodInstructions).toEqual(['plus de légumes']);
     const titles = allMeals(w).map((m) => m.recipe?.title);
     expect(titles).toEqual(SUITABLE);
     expect(meal(w, W(4), 'lunch').note).toBe('Pour bien commencer la semaine.');
@@ -647,6 +649,27 @@ describe('changer un plat (swap)', () => {
     const healthier: SwapProposal[] = (await owner.post(`/api/meals/${target.id}/swap`, { mode: 'healthier' })).json();
     expect(healthier.length).toBeGreaterThanOrEqual(2);
     expect((await owner.post(`/api/meals/${target.id}/swap`, { mode: 'magique' })).statusCode).toBe(400);
+  });
+
+  it('échange en un clic : sans IA au préchargement, autres idées, kcal fournis', async () => {
+    const w = await week(W(2));
+    const target = allMeals(w).find((m) => m.recipe && m.presentPersonIds.includes(lea.id)) as MealDto;
+    const fake = new FakeGemini().on('week.swap', () => {
+      throw new Error('ne doit pas être appelé');
+    });
+    setGemini(fake);
+    const first: SwapProposal[] = (await owner.post(`/api/meals/${target.id}/swap`, { mode: 'other', useAi: false })).json();
+    expect(fake.calls.filter((c) => c.label === 'week.swap')).toHaveLength(0);
+    expect(first.length).toBeGreaterThanOrEqual(2);
+    expect(first.every((p) => p.recipe && !p.draft)).toBe(true);
+    expect(first.some((p) => p.nutrition?.perPortion.kcal)).toBe(true);
+    const shown = first.map((p) => p.recipe?.id as string);
+    const res = await owner.post(`/api/meals/${target.id}/swap`, { mode: 'other', useAi: false, excludeRecipeIds: shown });
+    expect(res.statusCode).toBe(200);
+    const next: SwapProposal[] = res.json();
+    expect(next.every((p) => !shown.includes(p.recipe?.id as string))).toBe(true);
+    expect((await owner.post(`/api/meals/${target.id}/swap`, { mode: 'other', excludeRecipeIds: ['pas-un-uuid'] })).statusCode).toBe(400);
+    setGemini(unconfigured());
   });
 });
 

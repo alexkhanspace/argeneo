@@ -2,6 +2,7 @@ import type { ProductSummary } from '@shared/api-types';
 import { PromoBadge } from '@/components/catalog/PromoBadge';
 import { useRefMaps } from '@/api/queries/reference';
 import { ProductImage } from '@/components/catalog/ProductThumb';
+import { QualityBadges } from '@/components/catalog/QualityBadges';
 import { Badge, CardLink, Price, Skeleton } from '@/components/ui';
 import { cn } from '@/lib/cn';
 import { formatPack, formatProductUnitPrice } from './format';
@@ -41,6 +42,7 @@ export function ProductCard({ product, className }: { product: ProductSummary; c
           </span>
         )}
         <h3 className="line-clamp-2 min-h-[2.5em] text-sm leading-[1.25] font-semibold text-ink group-hover:text-tomato-ink">{product.label}</h3>
+        <QualityBadges quality={product.quality} size="xs" max={3} />
         <div className="mt-auto flex items-end justify-between gap-2 pt-1">
           <div className="min-w-0">
             <Price cents={product.effectivePriceCents ?? product.priceCents} size="lg" empty="Prix ?" />

@@ -7,6 +7,7 @@ import type {
   GenerateWeekRequest,
   IsoDate,
   MealDto,
+  MealNutrition,
   MoveMealRequest,
   RecipeDetail,
   RecipeDraft,
@@ -21,7 +22,7 @@ import type {
   WeekDetail,
   WeekSummary,
 } from '@shared/api-types';
-import { api } from '@/api/client';
+import { api, ApiError } from '@/api/client';
 import { qk } from '@/api/queryKeys';
 import { invalidateDeals } from './deals';
 
@@ -176,10 +177,33 @@ export interface GenerateWeekVariables {
 }
 
 /** POST /weeks/:start/generate — Gemini, repli heuristique côté serveur. Renvoie la semaine remplie. */
+/** Empreinte du menu (repas, plats, notes de génération) : détecte une génération terminée. */
+function weekSignature(week: WeekDetail | undefined): string {
+  if (!week) return '';
+  const meals = week.days.flatMap((d) => d.meals.map((m) => `${m.id}:${m.kind}:${m.recipe?.id ?? ''}:${m.titleOverride ?? ''}`));
+  return `${week.generatedBy ?? ''}|${week.generationNotes ?? ''}|${meals.join(',')}`;
+}
+
 export function useGenerateWeek() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ start, request }: GenerateWeekVariables) => api.post<WeekDetail>(`/weeks/${start}/generate`, request ?? {}),
+    mutationFn: async ({ start, request }: GenerateWeekVariables) => {
+      const before = weekSignature(qc.getQueryData<WeekDetail>(qk.week(start)));
+      const startedAt = Date.now();
+      try {
+        return await api.post<WeekDetail>(`/weeks/${start}/generate`, request ?? {});
+      } catch (err) {
+        // Connexion coupée pendant une longue génération (navigateur mobile, réseau) : le serveur
+        // continue et enregistre le menu ; on le récupère dès qu'il a changé.
+        if (!(err instanceof ApiError) || err.status !== 0 || Date.now() - startedAt < 20_000) throw err;
+        for (let i = 0; i < 30; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 5_000));
+          const week = await api.get<WeekDetail>(`/weeks/${start}`).catch(() => null);
+          if (week && weekSignature(week) !== before && (before !== '' || week.generatedBy != null)) return week;
+        }
+        throw err;
+      }
+    },
     onSuccess: (week, { start }) => {
       qc.setQueryData(qk.week(week.startDate), week);
       if (week.startDate !== start) qc.setQueryData(qk.week(start), week);
@@ -236,6 +260,7 @@ export function useUpdateMeal() {
       const reopened = patch.status !== undefined;
       const contentChanged = patch.recipeId !== undefined || patch.kind !== undefined || patch.leftoversOfMealId !== undefined || reopened;
       const quantityChanged = patch.guests !== undefined || patch.servingsOverride !== undefined;
+      if (contentChanged) staleSwapProposals(qc, meal.id);
       invalidatePlanning(qc, { shopping: contentChanged || quantityChanged, recipes: reopened });
     },
   });
@@ -249,8 +274,138 @@ export interface SwapMealVariables {
 /** POST /meals/:id/swap → 2 à 3 propositions (recettes du foyer + idée Gemini éventuelle). Rien n'est modifié. */
 export function useSwapMeal() {
   return useMutation({
-    mutationFn: ({ id, request }: SwapMealVariables) => api.post<SwapProposal[]>(`/meals/${id}/swap`, request),
+    mutationFn: ({ id, request }: SwapMealVariables) => api.post<SwapProposal[]>(`/meals/${id}/swap`, cleanSwapRequest(request)),
   });
+}
+
+// ---------------------------------------------------------------------------
+// Échange en un clic : propositions en cache (préchargées), adoption optimiste, annulation
+// ---------------------------------------------------------------------------
+
+const SWAP_PREFIX = 'meal-swap';
+/** Les propositions dépendent du reste de la semaine : 10 min de fraîcheur (route limitée à 20/min). */
+const SWAP_STALE_MS = 10 * 60_000;
+
+type SwapMealRef = Pick<MealDto, 'id' | 'kind' | 'recipe' | 'titleOverride'>;
+
+function cleanSwapRequest(request: SwapMealRequest): SwapMealRequest {
+  const instructions = request.instructions?.trim();
+  const out: SwapMealRequest = { mode: request.mode };
+  if (instructions) out.instructions = instructions;
+  if (request.useAi === false) out.useAi = false;
+  if (request.excludeRecipeIds?.length) out.excludeRecipeIds = [...new Set(request.excludeRecipeIds)].slice(-50);
+  return out;
+}
+
+/** Contenu actuel du repas : une autre recette appelle d'autres propositions. */
+function mealContentKey(meal: SwapMealRef): string {
+  return meal.recipe?.id ?? (meal.titleOverride ? `plat:${meal.titleOverride}` : meal.kind);
+}
+
+/** Clé TanStack des propositions d'un repas pour un filtre (`['meal-swap', id, contenu, mode, consignes]`). */
+export function swapQueryKey(meal: SwapMealRef, request: SwapMealRequest) {
+  return [
+    SWAP_PREFIX,
+    meal.id,
+    mealContentKey(meal),
+    request.mode,
+    request.instructions?.trim() ?? '',
+    request.useAi === false ? 'sans-ia' : 'ia',
+    (request.excludeRecipeIds ?? []).join(','),
+  ] as const;
+}
+
+function swapQueryOptions(meal: SwapMealRef, request: SwapMealRequest) {
+  return {
+    queryKey: swapQueryKey(meal, request),
+    queryFn: () => api.post<SwapProposal[]>(`/meals/${meal.id}/swap`, cleanSwapRequest(request)),
+    staleTime: SWAP_STALE_MS,
+    gcTime: 30 * 60_000,
+    // Pas de nouvel essai sur une erreur métier (409 repas passé, 429 trop de demandes…).
+    retry: (count: number, err: unknown) => count < 1 && (!(err instanceof ApiError) || err.status === 0 || err.status >= 500),
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  };
+}
+
+/** Propositions d'échange d'un repas (requête en cache : instantanée si préchargée). */
+export function useSwapProposals(meal: SwapMealRef | null | undefined, request: SwapMealRequest, options: { enabled?: boolean } = {}) {
+  const ref: SwapMealRef = meal ?? { id: '', kind: 'recipe', recipe: null, titleOverride: null };
+  return useQuery({ ...swapQueryOptions(ref, request), enabled: !!meal && (options.enabled ?? true) });
+}
+
+/** Précharge les propositions (survol, carte du jour et du lendemain) ; silencieux en cas d'erreur. */
+export function prefetchSwapProposals(qc: QueryClient, meal: SwapMealRef, request: SwapMealRequest = { mode: 'other' }) {
+  return qc.prefetchQuery(swapQueryOptions(meal, request));
+}
+
+/** Les propositions d'un repas sont à redemander (son contenu ou la semaine a changé). */
+function staleSwapProposals(qc: QueryClient, mealId: Uuid) {
+  void qc.invalidateQueries({ queryKey: [SWAP_PREFIX, mealId], refetchType: 'none' });
+}
+
+/** Contenu affiché d'un repas (mise à jour optimiste d'un échange ou de son annulation). */
+export function mealContentSnapshot(meal: MealDto): Partial<MealDto> {
+  return {
+    kind: meal.kind,
+    recipe: meal.recipe,
+    titleOverride: meal.titleOverride,
+    title: meal.title,
+    leftoversOf: meal.leftoversOf ?? null,
+    estimatedCostCents: meal.estimatedCostCents,
+    nutrition: meal.nutrition ?? null,
+    warnings: meal.warnings,
+    note: meal.note,
+    status: meal.status,
+  };
+}
+
+/** PATCH qui rétablit le contenu d'un repas (« Annuler » après un échange), note comprise. */
+export function mealRestorePatch(previous: MealDto): UpdateMealRequest {
+  const note = previous.note;
+  if (previous.kind === 'leftovers') return { kind: 'leftovers', titleOverride: previous.titleOverride, leftoversOfMealId: previous.leftoversOf?.mealId ?? null, note };
+  if (previous.kind !== 'recipe') return { kind: previous.kind, titleOverride: previous.titleOverride, note };
+  return { kind: 'recipe', recipeId: previous.recipe?.id ?? null, titleOverride: previous.titleOverride, note };
+}
+
+/**
+ * Note écrite par le planificateur à propos du plat choisi (« Déjà au menu mardi soir : plat servi
+ * une deuxième fois… », « En promotion cette semaine… », « D'après vos consignes… ») : elle ne
+ * vaut plus quand le plat change et est effacée lors d'un échange (une note du foyer est gardée).
+ */
+const PLANNER_NOTE =
+  /^(Déjà au menu |En promotion cette semaine|Utilise .+ à consommer rapidement|Plat rapide\s*:|D’après vos consignes|Aucune recette disponible|Aucune de vos recettes|Toutes vos recettes adaptées|« [^»]+ » est prioritaire|Consignes? « )/;
+
+export function isPlannerNote(note: string | null | undefined): boolean {
+  return !!note && PLANNER_NOTE.test(note.trim());
+}
+
+/**
+ * Fiche d'une recette proposée : ses valeurs nutritionnelles quand la proposition ne les donne pas.
+ * Même clé que `useRecipe(id)` (cache partagé avec la page recette).
+ */
+export function useProposalRecipe(recipeId: Uuid | null | undefined, options: { enabled?: boolean } = {}) {
+  return useQuery({
+    queryKey: qk.recipe(recipeId ?? ''),
+    queryFn: ({ signal }) => api.get<RecipeDetail>(`/recipes/${recipeId}`, undefined, signal),
+    enabled: !!recipeId && (options.enabled ?? true),
+    staleTime: SWAP_STALE_MS,
+    refetchOnWindowFocus: false,
+  });
+}
+
+/** Apports d'une portion de la proposition : fournis par le serveur, sinon fiche recette en cache, sinon brouillon. */
+export function proposalNutrition(qc: QueryClient, proposal: SwapProposal): MealNutrition | null {
+  if (proposal.nutrition) return proposal.nutrition;
+  if (proposal.recipe) return recipeDetailNutrition(qc.getQueryData<RecipeDetail>(qk.recipe(proposal.recipe.id)));
+  const n = proposal.draft?.nutritionPerServing;
+  return n ? { perPortion: n, coverage: 1, source: 'recipe' } : null;
+}
+
+/** Valeurs d'une fiche recette sous la forme `MealNutrition` (null si non calculées). */
+export function recipeDetailNutrition(detail: RecipeDetail | null | undefined): MealNutrition | null {
+  if (!detail?.nutritionPerServing) return null;
+  return { perPortion: detail.nutritionPerServing, coverage: detail.nutritionCoverage ?? 1, source: detail.nutritionSource ?? undefined };
 }
 
 /** Brouillon Gemini → corps accepté par POST /recipes (champs d'analyse retirés). */
@@ -262,16 +417,18 @@ export function draftToRecipeInput(draft: RecipeDraft): RecipeInput {
 export interface AdoptProposalVariables {
   mealId: Uuid;
   proposal: SwapProposal;
+  /** Note actuelle du repas : effacée si c'est une note du planificateur sur l'ancien plat. */
+  previousNote?: string | null;
 }
 
 /**
- * Adopte une proposition : recette existante (PATCH du repas) ou nouvelle recette
- * (POST /recipes avec le brouillon, puis PATCH du repas).
+ * Adopte une proposition : recette existante (PATCH du repas, affichée aussitôt : mise à jour
+ * optimiste) ou nouvelle recette (POST /recipes avec le brouillon, puis PATCH du repas).
  */
 export function useAdoptProposal() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async ({ mealId, proposal }: AdoptProposalVariables) => {
+    mutationFn: async ({ mealId, proposal, previousNote }: AdoptProposalVariables) => {
       let recipeId = proposal.recipe?.id ?? null;
       let created: RecipeDetail | null = null;
       if (!recipeId && proposal.draft) {
@@ -279,11 +436,35 @@ export function useAdoptProposal() {
         recipeId = created.id;
       }
       if (!recipeId) throw new Error('Cette proposition ne contient pas de recette.');
-      const meal = await api.patch<MealDto>(`/meals/${mealId}`, { kind: 'recipe', recipeId, titleOverride: null });
+      const patch: UpdateMealRequest = { kind: 'recipe', recipeId, titleOverride: null };
+      if (isPlannerNote(previousNote)) patch.note = null;
+      const meal = await api.patch<MealDto>(`/meals/${mealId}`, patch);
       return { meal, created };
     },
+    onMutate: async ({ mealId, proposal, previousNote }) => {
+      const recipe = proposal.recipe;
+      if (!recipe) return { snapshots: [] as Snapshot[] };
+      await qc.cancelQueries({ queryKey: [WEEK_PREFIX] });
+      const nutrition = proposalNutrition(qc, proposal);
+      const snapshots = patchCachedMeal(qc, mealId, (m) => ({
+        ...m,
+        kind: 'recipe',
+        recipe,
+        titleOverride: null,
+        title: recipe.title,
+        leftoversOf: null,
+        estimatedCostCents: proposal.estimatedCostCents,
+        nutrition,
+        warnings: [],
+        status: 'planned',
+        note: isPlannerNote(previousNote) ? null : m.note,
+      }));
+      return { snapshots };
+    },
+    onError: (_err, _vars, ctx) => restore(qc, ctx?.snapshots),
     onSuccess: ({ meal, created }) => {
       storeMeal(qc, meal);
+      staleSwapProposals(qc, meal.id);
       if (created) {
         qc.setQueryData(qk.recipe(created.id), created);
         invalidateDeals(qc);

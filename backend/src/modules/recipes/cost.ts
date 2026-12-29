@@ -1,7 +1,9 @@
-import type { BaseUnit, IngredientDto, ProductSummary, RayonCode, UnitCode, Uuid } from '@shared/api-types';
+import type { BaseUnit, IngredientDto, Nutrition, NutritionSource, ProductSummary, RayonCode, UnitCode, Uuid } from '@shared/api-types';
 import type { Queryable } from '../../db/pool';
 import { round, scaleQuantity } from '../../domain/units';
 import { notFound } from '../../lib/errors';
+import { effectiveNutrition } from '../nutrition/compute';
+import { refreshRecipesNutrition } from '../nutrition/store';
 import { formatIngredientDisplay } from './ingredients';
 import { ensureIngredientLinks, type LinkRequest, type ResolvedLink } from './matching';
 import { effectiveGramsPerPiece, quantityCost } from './pricing';
@@ -24,6 +26,11 @@ export { effectiveGramsPerPiece } from './pricing';
  * proportionnel quand il est connu, sans peser sur la couverture (calculée sur les
  * ingrédients principaux). Les ingrédients facultatifs sont chiffrés individuellement
  * mais exclus du total. L'eau du robinet (notPurchased) coûte 0.
+ *
+ * Nutrition (module nutrition) : chaque calcul de coût (unitaire ou en lot) calcule aussi les
+ * apports par portion avec les mêmes lignes et liens, et met à jour le cache
+ * recipes.nutrition_per_serving / nutrition_computed / nutrition_coverage ; computeRecipeCost
+ * renvoie la valeur affichée (`nutrition`).
  */
 
 export interface IngredientRow {
@@ -52,11 +59,25 @@ export interface RecipeCostSummary {
   coverage: number;
 }
 
+export interface RecipeNutritionInfo {
+  /** Calcul d'après les ingrédients (par portion), null si rien n'est chiffré. */
+  computed: Nutrition | null;
+  /** Part du poids des ingrédients dont les valeurs sont connues (0–1). */
+  computedCoverage: number;
+  /** Valeur à afficher : saisie sur la recette (complétée par le calcul), sinon calcul si couverture ≥ 70 %. */
+  perServing: Nutrition | null;
+  /** Couverture de la valeur affichée (1 pour une valeur saisie). */
+  coverage: number;
+  source: NutritionSource | null;
+}
+
 export interface RecipeCostResult extends RecipeCostSummary {
   servings: number;
   /** Coût pour les portions de base de la recette (valeur mise en cache). */
   baseCostCents: number | null;
   ingredients: IngredientDto[];
+  /** Apports par portion (module nutrition). */
+  nutrition?: RecipeNutritionInfo;
 }
 
 const INGREDIENT_COLUMNS = `id, recipe_id, position, name, ingredient_key, display, quantity, unit, quantity_base, base_unit,
@@ -175,13 +196,18 @@ export async function updateCostCache(db: Queryable, householdId: Uuid, entries:
  * le cache de coût. 404 si la recette n'appartient pas au foyer.
  */
 export async function computeRecipeCost(db: Queryable, householdId: Uuid, recipeId: Uuid, servings?: number | null): Promise<RecipeCostResult> {
-  const recipe = await db.maybeOne<{ servings: number }>('SELECT servings FROM recipes WHERE id = $1 AND household_id = $2', [recipeId, householdId]);
+  const recipe = await db.maybeOne<{ servings: number; nutrition_per_serving: Nutrition | null; nutrition_computed: Nutrition | null }>(
+    'SELECT servings, nutrition_per_serving, nutrition_computed FROM recipes WHERE id = $1 AND household_id = $2',
+    [recipeId, householdId],
+  );
   if (!recipe) throw notFound('Recette introuvable.');
   const target = servings != null && servings > 0 ? servings : recipe.servings;
   const rows = (await loadIngredientRows(db, [recipeId])).get(recipeId) ?? [];
   const links = await ensureIngredientLinks(db, householdId, linkRequestsFor(rows));
   const built = buildIngredients(rows, recipe.servings, target, links);
   await updateCostCache(db, householdId, [{ id: recipeId, baseCostCents: built.baseCostCents }]);
+  const calc = (await refreshRecipesNutrition(db, householdId, [{ id: recipeId, servings: recipe.servings, rows }], links)).get(recipeId);
+  const shown = effectiveNutrition(recipe.nutrition_per_serving, recipe.nutrition_computed, calc ?? { perServing: null, coverage: 0 });
   return {
     servings: target,
     costCents: built.costCents,
@@ -189,6 +215,13 @@ export async function computeRecipeCost(db: Queryable, householdId: Uuid, recipe
     coverage: built.coverage,
     baseCostCents: built.baseCostCents,
     ingredients: built.ingredients,
+    nutrition: {
+      computed: calc?.perServing ?? null,
+      computedCoverage: calc?.coverage ?? 0,
+      perServing: shown.perServing,
+      coverage: shown.coverage,
+      source: shown.source,
+    },
   };
 }
 
@@ -254,5 +287,11 @@ export async function computeRecipeCosts(
     cache.push({ id: r.id, baseCostCents: built.baseCostCents });
   }
   await updateCostCache(db, householdId, cache);
+  await refreshRecipesNutrition(
+    db,
+    householdId,
+    recipes.map((r) => ({ id: r.id, servings: r.servings, rows: rowsByRecipe.get(r.id) ?? [] })),
+    links,
+  );
   return out;
 }

@@ -26,6 +26,7 @@ import { addDays, daysBetween, mondayOf, todayParis } from '../../lib/dates';
 import { conflict, notFound } from '../../lib/errors';
 import { logEvent } from '../../lib/events';
 import { findProductCandidates, getProductSummaries } from '../catalog/service';
+import { loadQualityPrefs, type ResolvedQualityPrefs } from '../catalog/quality';
 import { createExpense } from '../memory/expenses';
 import { createPantryItems, updatePantryItem, type PantryItemInputParsed } from '../pantry/service';
 import { guessLocation } from '../pantry/parse';
@@ -321,6 +322,8 @@ function mapItem(r: ItemRow, product: ProductSummary | null, usedFor: Map<Uuid, 
   if (eco?.promoAlternative && eco.promoReason) {
     extra.promoAlternative = { product: eco.promoAlternative.option.product, savingCents: eco.promoAlternative.savingCents, reason: eco.promoReason };
   }
+  const choiceReason = r.source === 'menu' ? readPurchaseInfo(r.purchase_info)?.choiceReason : null;
+  if (choiceReason) extra.choiceReason = choiceReason;
   return {
     id: r.id,
     product,
@@ -404,13 +407,19 @@ function rowCandidates(info: PurchaseInfo | null, product: ProductSummary | null
 }
 
 /** Alternative en promotion d'une ligne « menu » non cochée d'une liste active. */
-function rowPromoAlternative(r: ItemRow, product: ProductSummary | null, products: Map<number, ProductSummary>, only?: number): PromoAlternative | null {
+function rowPromoAlternative(
+  r: ItemRow,
+  product: ProductSummary | null,
+  products: Map<number, ProductSummary>,
+  only?: number,
+  prefs?: ResolvedQualityPrefs | null,
+): PromoAlternative | null {
   if (r.source !== 'menu' || r.checked || !product) return null;
   const info = readPurchaseInfo(r.purchase_info);
   const candidates = rowCandidates(info, product, products);
   if (!info || !candidates) return null;
   const need = rowNeed(r, info, product);
-  return need ? promoAlternative(need, product, candidates, { only }) : null;
+  return need ? promoAlternative(need, product, candidates, { only, prefs }) : null;
 }
 
 /** Avantage d'une promotion en clair (« Remise immédiate de 34 % en caisse »). */
@@ -443,9 +452,15 @@ function leftoverText(r: ItemRow, rest: { left: number } | null): string | null 
   return `${text} ${n >= 2 ? 'resteront' : 'restera'} au placard`;
 }
 
-function itemEconomics(r: ItemRow, product: ProductSummary | null, products: Map<number, ProductSummary>, active: boolean): ItemEconomics {
+function itemEconomics(
+  r: ItemRow,
+  product: ProductSummary | null,
+  products: Map<number, ProductSummary>,
+  active: boolean,
+  prefs: ResolvedQualityPrefs | null,
+): ItemEconomics {
   const rest = r.source === 'menu' ? lineLeftover(r, product) : null;
-  const alt = active ? rowPromoAlternative(r, product, products) : null;
+  const alt = active ? rowPromoAlternative(r, product, products, undefined, prefs) : null;
   const info = alt ? readPurchaseInfo(r.purchase_info) : null;
   return {
     leftoverCents: r.source === 'menu' ? leftoverCents(r.estimated_cents, r.packages, rest) : null,
@@ -470,19 +485,20 @@ async function itemDtosWithEconomics(db: Queryable, householdId: Uuid, rows: Ite
     ? rows.filter((r) => r.source === 'menu' && !r.checked).flatMap((r) => readPurchaseInfo(r.purchase_info)?.candidateIds ?? [])
     : [];
   const ids = [...new Set([...productIds, ...candidateIds])];
-  const [products, usedFor] = await Promise.all([
+  const [products, usedFor, prefs] = await Promise.all([
     ids.length ? getProductSummaries(db, householdId, ids) : Promise.resolve(new Map<number, ProductSummary>()),
     loadUsedFor(
       db,
       householdId,
       rows.flatMap((r) => r.meal_ids ?? []),
     ),
+    opts.active ? loadQualityPrefs(db, householdId) : Promise.resolve(null),
   ]);
   if (opts.refresh) await refreshPrices(db, householdId, rows, products);
   const out: ItemsWithEconomics = { items: [], leftoverCents: 0, promoSavingsCents: 0, possibleSavingsCents: 0 };
   for (const r of rows) {
     const product = r.product_id != null ? (products.get(r.product_id) ?? null) : null;
-    const eco = itemEconomics(r, product, products, opts.active);
+    const eco = itemEconomics(r, product, products, opts.active, prefs);
     out.items.push(mapItem(r, product, usedFor, eco));
     out.leftoverCents += eco.leftoverCents ?? 0;
     out.promoSavingsCents += eco.promoSavingCents;
@@ -968,7 +984,7 @@ export async function adoptPromo(db: Queryable, householdId: Uuid, itemId: Uuid,
     const ids = [row.product_id, ...(info?.candidateIds ?? [])].filter((x): x is number => x != null);
     const products = ids.length ? await getProductSummaries(tx, householdId, ids) : new Map<number, ProductSummary>();
     const current = row.product_id != null ? (products.get(row.product_id) ?? null) : null;
-    const alt = rowPromoAlternative(row, current, products, body.productId);
+    const alt = rowPromoAlternative(row, current, products, body.productId, await loadQualityPrefs(tx, householdId));
     if (!alt || !info) {
       throw conflict(
         body.productId != null

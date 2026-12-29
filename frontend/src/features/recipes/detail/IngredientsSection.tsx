@@ -6,6 +6,7 @@ import { errorMessage } from '@/api/client';
 import { useLinkIngredient } from '@/api/queries/recipes';
 import { ProductPicker } from '@/components/catalog/ProductPicker';
 import { ProductThumb } from '@/components/catalog/ProductThumb';
+import { QualityBadges } from '@/components/catalog/QualityBadges';
 import { Badge, Button, DropdownMenu, FoodVisual, IconButton, Tooltip } from '@/components/ui';
 import { cn } from '@/lib/cn';
 import { formatEuros, NBSP, plural } from '@/lib/format';
@@ -45,7 +46,9 @@ export function IngredientsSection({ ingredients, servings, updating, className 
       {
         onSuccess: () =>
           toast.success(
-            product ? `${quoted(product.label)} associé à ${quoted(ing.name)}, dans toutes vos recettes.` : `${quoted(ing.name)} revient au choix automatique du produit le moins cher.`,
+            product
+              ? `${quoted(product.label)} associé à ${quoted(ing.name)}, dans toutes vos recettes.`
+              : `${quoted(ing.name)} revient au choix automatique : le moins cher au kilo, selon vos préférences de qualité.`,
           ),
         onError: (err) => toast.error(errorMessage(err)),
       },
@@ -75,8 +78,9 @@ export function IngredientsSection({ ingredients, servings, updating, className 
               </>
             )}
           </p>
-          <p className="mt-0.5 flex items-center gap-1 text-[12px] text-ink-faint">
-            Produit Leclerc le moins cher au kilo, ou votre choix (<Check className="size-3 text-basil-ink" strokeWidth={3} aria-label="coche verte" />).
+          <p className="mt-0.5 text-[12px] text-ink-faint">
+            Produit Leclerc le moins cher au kilo selon vos préférences de qualité, ou votre choix (
+            <Check className="inline size-3 -translate-y-px text-basil-ink" strokeWidth={3} aria-label="coche verte" />).
           </p>
         </div>
       </div>
@@ -168,7 +172,7 @@ function IngredientRow({ ingredient: i, onPick, onReset, pending }: { ingredient
                   </span>
                 </Tooltip>
               )}
-              <span className="min-w-0 truncate" title={i.productLinkConfirmed ? product.label : `${product.label} (le moins cher au kilo, choisi automatiquement)`}>
+              <span className="min-w-0 truncate" title={i.productLinkConfirmed ? product.label : `${product.label} (choisi automatiquement : le moins cher au kilo, selon vos préférences de qualité)`}>
                 {product.label}
               </span>
               {product.priceCents !== null && <span className="tabular shrink-0 text-ink-faint">{formatEuros(product.effectivePriceCents ?? product.priceCents)}</span>}
@@ -177,6 +181,7 @@ function IngredientRow({ ingredient: i, onPick, onReset, pending }: { ingredient
             <span className="font-medium text-tomato-ink">Aucun produit associé{NBSP}: coût inconnu</span>
           )}
         </div>
+        {product && !i.notPurchased && <QualityBadges quality={product.quality} size="xs" max={3} className="mt-1" />}
       </div>
       <div className="flex shrink-0 flex-col items-end gap-1">
         <span className={cn('tabular font-display text-[15px] font-semibold', i.costCents === null ? 'text-ink-faint' : i.optional ? 'text-ink-soft' : 'text-ink')}>
@@ -189,7 +194,7 @@ function IngredientRow({ ingredient: i, onPick, onReset, pending }: { ingredient
               align="end"
               items={[
                 { label: 'Changer de produit', icon: <ArrowLeftRight />, onSelect: onPick },
-                ...(i.productLinkConfirmed ? [{ label: 'Revenir au moins cher', icon: <RotateCcw />, onSelect: onReset }] : []),
+                ...(i.productLinkConfirmed ? [{ label: 'Revenir au choix automatique', icon: <RotateCcw />, onSelect: onReset }] : []),
               ]}
               trigger={<IconButton aria-label={`Produit de ${quoted(i.name)}`} icon={pending ? <span className="size-4 animate-spin rounded-full border-2 border-current border-t-transparent" /> : <MoreHorizontal />} size="sm" disabled={pending} />}
             />

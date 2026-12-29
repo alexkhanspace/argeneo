@@ -1,9 +1,9 @@
-import type { MealDto, MealKind, MealSlot, PersonDto, SwapMode, WeekDetail } from '@shared/api-types';
+import type { MealDto, MealKind, MealSlot, PersonDto, WeekDetail } from '@shared/api-types';
 import { addDays, daysBetween, formatDateFr, formatNumber, NBSP, slotLabel, SLOT_ORDER, todayIso } from '@/lib/format';
 import type { BrandTone } from '@/lib/visual';
 
-/** Personne affichable dans une pile d'avatars. */
-export type PersonLite = Pick<PersonDto, 'id' | 'name' | 'avatar' | 'color' | 'isActive'>;
+/** Personne affichable dans une pile d'avatars (facteur de portion : apports de sa part). */
+export type PersonLite = Pick<PersonDto, 'id' | 'name' | 'avatar' | 'color' | 'isActive'> & { portionFactor?: number };
 
 /** Habillage des repas qui ne sont pas des recettes. */
 export const KIND_META: Record<Exclude<MealKind, 'recipe'>, { label: string; short: string; emoji: string; tone: BrandTone; hint: string }> = {
@@ -24,20 +24,8 @@ export function ratingMeta(rating: number) {
   return RATINGS.find((r) => r.value === rating) ?? RATINGS[2];
 }
 
-/** Modes de proposition automatique (swap). */
-export const SWAP_MODES: { mode: SwapMode; label: string; emoji: string; tone: BrandTone }[] = [
-  { mode: 'other', label: 'Autre idée', emoji: '🎲', tone: 'tomato' },
-  { mode: 'cheaper', label: 'Moins cher', emoji: '💶', tone: 'basil' },
-  { mode: 'faster', label: 'Plus rapide', emoji: '⚡', tone: 'saffron' },
-  { mode: 'healthier', label: 'Plus équilibré', emoji: '🥦', tone: 'basil' },
-  { mode: 'use_expiring', label: 'Utiliser le placard', emoji: '🧊', tone: 'blueberry' },
-];
-
 /** Raisons rapides d'un repas non cuisiné. */
 export const SKIP_REASONS = ['Pas eu le temps', 'Pas envie', 'On a mangé dehors', 'Il manquait un ingrédient'];
-
-/** Consignes d'exemple pour la génération. */
-export const INSTRUCTION_EXAMPLES = ['Plus de légumes', 'Raclette samedi soir', 'Rien de long mercredi', 'Du poisson une fois', 'Un plat à base de restes', 'Pas de four cette semaine'];
 
 /**
  * Le repas n'a encore rien de prévu (créneau « à planifier ») : ni recette, ni plat saisi à la main

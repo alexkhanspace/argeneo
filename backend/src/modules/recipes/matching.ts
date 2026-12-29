@@ -2,6 +2,15 @@ import { z } from 'zod';
 import type { BaseUnit, IngredientMatchResponse, ProductSummary, UnitCode, Uuid } from '@shared/api-types';
 import type { Queryable } from '../../db/pool';
 import { getGemini, type GeminiClient } from '../../services/gemini';
+import {
+  describeQualityPrefs,
+  loadQualityPrefs,
+  qualityBonus,
+  qualitySummaryFr,
+  tagQualityPrefs,
+  wantsLabelledProducts,
+  type ResolvedQualityPrefs,
+} from '../catalog/quality';
 import { findProductCandidates, getProductSummaries, getVisibleProduct, type ProductCandidate } from '../catalog/service';
 import { isNotPurchasedKey, keyOf, normName } from './ingredients';
 import { pricePerThousand } from './pricing';
@@ -20,6 +29,11 @@ import { pricePerThousand } from './pricing';
  *   - PORTION : le lien (moins cher au kilo parmi les équivalents) chiffre une portion de recette ;
  *   - ACHAT : la liste de courses choisit parmi les équivalents (findEquivalentProducts) le
  *     conditionnement le moins cher en caisse pour le besoin de la semaine — sauf lien confirmé.
+ *
+ * Préférences de qualité du foyer (réglage `quality`, catalog/quality.ts) : le lien automatique est
+ * le moins cher au kilo CORRIGÉ du bonus de chaque produit (bio, Label Rouge, premier prix évité…) ;
+ * les équivalents restent les mêmes produits, marqués des préférences pour la liste de courses
+ * (choosePurchase). Un lien confirmé par le foyer n'est jamais remplacé.
  */
 
 /** Score minimal (0–1) pour retenir automatiquement un candidat. */
@@ -36,6 +50,23 @@ const COSTABLE_TOLERANCE = 0.2;
 const OUTLIER_RATIO = 0.35;
 /** Durée de validité d'une recherche infructueuse. */
 const MISS_TTL = "interval '7 days'";
+/** Candidats examinés par ingrédient (davantage quand le foyer recherche des produits labellisés). */
+const CANDIDATE_LIMIT = 8;
+const LABELLED_CANDIDATE_LIMIT = 14;
+
+function candidateLimit(prefs: ResolvedQualityPrefs | null | undefined): number {
+  return prefs && wantsLabelledProducts(prefs) ? LABELLED_CANDIDATE_LIMIT : CANDIDATE_LIMIT;
+}
+
+/**
+ * Candidats examinés : les CANDIDATE_LIMIT premiers, plus, au-delà, ceux que les préférences du foyer
+ * favorisent nettement (bio, Label Rouge, labels en priorité qualité) — la recherche élargie ne
+ * modifie pas le choix des autres ingrédients.
+ */
+export function preferredCandidates(cands: ProductCandidate[], prefs: ResolvedQualityPrefs | null | undefined): ProductCandidate[] {
+  if (!prefs || cands.length <= CANDIDATE_LIMIT) return cands;
+  return cands.filter((c, i) => i < CANDIDATE_LIMIT || qualityBonus(c.product, prefs).bonus >= 0.15);
+}
 
 export type LinkSource = 'auto' | 'gemini' | 'user';
 
@@ -163,8 +194,15 @@ interface RankedCandidate {
  *     prix au kilo plausible), du moins cher au plus cher à l'unité — parmi eux, la liste de courses
  *     choisit le conditionnement le moins cher EN CAISSE pour le besoin de la semaine
  *     (shopping/purchase.ts). Contient toujours `chosen`.
+ * Avec des préférences de qualité (`prefs`), `chosen` est le moins cher à l'unité corrigé du bonus de
+ * chaque produit (prix / (1 + bonus)) et les équivalents sont triés de même ; sans préférences, le
+ * classement est celui du prix seul.
  */
-export function rankCandidates(cands: ProductCandidate[], req: Partial<LinkRequest> = {}): { chosen: ProductCandidate | null; equivalents: ProductCandidate[] } {
+export function rankCandidates(
+  cands: ProductCandidate[],
+  req: Partial<LinkRequest> = {},
+  prefs: ResolvedQualityPrefs | null = null,
+): { chosen: ProductCandidate | null; equivalents: ProductCandidate[] } {
   const scored: RankedCandidate[] = cands
     .filter((c) => !excludedFor(req.key, c.product.label))
     .map((c) => {
@@ -184,15 +222,21 @@ export function rankCandidates(cands: ProductCandidate[], req: Partial<LinkReque
   const pool = priced.some((x) => !x.variant) ? priced.filter((x) => !x.variant) : priced;
   if (pool.length) {
     const byPrice = [...pool].sort((a, b) => a.ppk - b.ppk || b.s - a.s);
+    // Préférences de qualité : prix à l'unité corrigé du bonus du produit (ordre inchangé sans préférences).
+    const byPreference = <T extends { c: ProductCandidate; ppk: number }>(xs: T[]): T[] => {
+      if (!prefs) return xs;
+      const adjusted = new Map(xs.map((x) => [x, x.ppk / (1 + qualityBonus(x.c.product, prefs).bonus)]));
+      return [...xs].sort((a, b) => (adjusted.get(a) as number) - (adjusted.get(b) as number));
+    };
     if (byPrice.length === 2) {
       // Deux prix très éloignés : impossible de savoir lequel est faux, on suit le classement de la recherche.
-      return byPrice[0].ppk >= byPrice[1].ppk * OUTLIER_RATIO
-        ? { chosen: byPrice[0].c, equivalents: byPrice.map((x) => x.c) }
-        : { chosen: pool[0].c, equivalents: [pool[0].c] };
+      if (byPrice[0].ppk < byPrice[1].ppk * OUTLIER_RATIO) return { chosen: pool[0].c, equivalents: [pool[0].c] };
+      const ranked = byPreference(byPrice);
+      return { chosen: ranked[0].c, equivalents: ranked.map((x) => x.c) };
     }
     // Un prix très inférieur à la médiane trahit une contenance mal lue.
     const median = byPrice[Math.floor(byPrice.length / 2)].ppk;
-    const plausible = byPrice.filter((x) => x.ppk >= median * OUTLIER_RATIO);
+    const plausible = byPreference(byPrice.filter((x) => x.ppk >= median * OUTLIER_RATIO));
     const chosen = (plausible[0] ?? pool[0]).c;
     return { chosen, equivalents: plausible.length ? plausible.map((x) => x.c) : [chosen] };
   }
@@ -208,33 +252,42 @@ export function rankCandidates(cands: ProductCandidate[], req: Partial<LinkReque
  * C'est le produit qui sert à estimer une portion ; le produit à ACHETER pour la semaine est
  * choisi par la liste de courses parmi les équivalents (rankCandidates).
  */
-export function pickCandidate(cands: ProductCandidate[], req: Partial<LinkRequest> = {}): ProductCandidate | null {
-  return rankCandidates(cands, req).chosen;
+export function pickCandidate(
+  cands: ProductCandidate[],
+  req: Partial<LinkRequest> = {},
+  prefs: ResolvedQualityPrefs | null = null,
+): ProductCandidate | null {
+  return rankCandidates(cands, req, prefs).chosen;
 }
 
 /**
  * Produits équivalents pour un lot d'ingrédients (une entrée par clé ayant au moins un
  * candidat) : candidats de findProductCandidates retenus par rankCandidates. Sert à la liste de
- * courses (format le moins cher en caisse, promotions équivalentes) ; ne mémorise rien.
+ * courses (format le moins cher en caisse, promotions équivalentes) ; ne mémorise rien. Chaque liste
+ * est marquée des préférences de qualité du foyer (tagQualityPrefs) : choosePurchase les applique.
+ * `opts.prefs` remplace les préférences enregistrées (tests, simulations).
  */
 export async function findEquivalentProducts(
   db: Queryable,
   householdId: Uuid,
   requests: LinkRequest[],
-  opts: { concurrency?: number } = {},
+  opts: { concurrency?: number; prefs?: ResolvedQualityPrefs } = {},
 ): Promise<Map<string, ProductSummary[]>> {
   const byKey = new Map<string, LinkRequest>();
   for (const r of requests) if (r.key && !isNotPurchasedKey(r.key) && !byKey.has(r.key)) byKey.set(r.key, r);
   const out = new Map<string, ProductSummary[]>();
   const todo = [...byKey.values()];
+  if (!todo.length) return out;
+  const prefs = opts.prefs ?? (await loadQualityPrefs(db, householdId));
+  const limit = candidateLimit(prefs);
   const concurrency = Math.max(1, opts.concurrency ?? 4);
   let next = 0;
   const worker = async () => {
     while (next < todo.length) {
       const req = todo[next++];
-      const candidates = await findProductCandidates(db, householdId, searchTextForKey(req.key), { food: true, limit: 8 });
-      const { equivalents } = rankCandidates(candidates, req);
-      if (equivalents.length) out.set(req.key, equivalents.map((c) => c.product));
+      const candidates = preferredCandidates(await findProductCandidates(db, householdId, searchTextForKey(req.key), { food: true, limit }), prefs);
+      const { equivalents } = rankCandidates(candidates, req, prefs);
+      if (equivalents.length) out.set(req.key, tagQualityPrefs(equivalents.map((c) => c.product), prefs));
     }
   };
   await Promise.all(Array.from({ length: Math.min(concurrency, todo.length) }, worker));
@@ -289,6 +342,14 @@ export async function storeAutoLink(db: Queryable, householdId: Uuid, key: strin
   await db.exec('DELETE FROM ingredient_match_misses WHERE household_id = $1 AND ingredient_key = $2', [householdId, key]);
 }
 
+/**
+ * Oublie les liens automatiques (sources 'auto' et 'gemini', non confirmés) du foyer : ils seront
+ * recherchés à nouveau, avec les préférences de qualité actuelles. Les liens confirmés restent.
+ */
+export async function resetAutomaticLinks(db: Queryable, householdId: Uuid): Promise<number> {
+  return db.exec('DELETE FROM ingredient_product_links WHERE household_id = $1 AND NOT confirmed', [householdId]);
+}
+
 async function storeMiss(db: Queryable, householdId: Uuid, key: string): Promise<void> {
   await db.exec(
     `INSERT INTO ingredient_match_misses (household_id, ingredient_key, checked_at) VALUES ($1, $2, now())
@@ -302,9 +363,11 @@ async function searchAndStore(
   db: Queryable,
   householdId: Uuid,
   req: LinkRequest,
+  prefs: ResolvedQualityPrefs | null,
 ): Promise<{ chosen: ProductCandidate | null; candidates: ProductCandidate[] }> {
-  const candidates = await findProductCandidates(db, householdId, searchTextForKey(req.key), { food: true, limit: 8 });
-  const chosen = pickCandidate(candidates, req);
+  const found = await findProductCandidates(db, householdId, searchTextForKey(req.key), { food: true, limit: candidateLimit(prefs) });
+  const candidates = preferredCandidates(found, prefs);
+  const chosen = pickCandidate(candidates, req, prefs);
   if (chosen) await storeAutoLink(db, householdId, req.key, chosen.product.id);
   else await storeMiss(db, householdId, req.key);
   return { chosen, candidates };
@@ -360,11 +423,13 @@ export async function ensureIngredientLinks(
   const misses = await loadValidMisses(db, householdId, pending.map((p) => p.key));
   const limit = opts.maxSearches ?? Number.POSITIVE_INFINITY;
   let searches = 0;
+  let prefs: ResolvedQualityPrefs | null = null;
   for (const req of pending) {
     if (misses.has(req.key)) continue;
     if (searches >= limit) break;
     searches++;
-    const { chosen } = await searchAndStore(db, householdId, req);
+    prefs ??= await loadQualityPrefs(db, householdId);
+    const { chosen } = await searchAndStore(db, householdId, req, prefs);
     if (chosen) out.set(req.key, { ingredientKey: req.key, product: chosen.product, confirmed: false, source: 'auto', notPurchased: false });
   }
   return out;
@@ -470,6 +535,7 @@ Pour chaque ingrédient, choisis parmi les candidats proposés le produit qu'une
 - le produit brut et nature plutôt qu'un produit transformé, aromatisé ou un plat préparé ;
 - jamais d'aliment pour animaux ni d'aliment pour bébé ;
 - à qualité équivalente, un format courant au meilleur prix au kilo ;
+- si des préférences de qualité du foyer sont indiquées (bio, Label Rouge, premier prix à éviter…), un candidat qui les respecte à un prix raisonnable ;
 - productId = null si aucun candidat ne correspond vraiment à l'ingrédient.
 Les libellés Leclerc sont abrégés (« CR » crème, « PDT » pommes de terre, « S/AT » sous atmosphère, « MR » marque repère).
 Réponds uniquement avec le JSON demandé, une entrée par ingrédient.`;
@@ -499,9 +565,11 @@ export async function matchIngredientsWithGemini(
     return l ? !l.confirmed && l.source === 'auto' : !misses.has(k);
   });
   const maxKeys = opts.maxKeys ?? 40;
+  const prefs = await loadQualityPrefs(db, householdId);
+  const perKey = wantsLabelledProducts(prefs) ? 7 : 5;
   const entries: { key: string; candidates: ProductCandidate[] }[] = [];
   for (const key of todo.slice(0, maxKeys)) {
-    const candidates = await findProductCandidates(db, householdId, searchTextForKey(key), { food: true, limit: 5 });
+    const candidates = await findProductCandidates(db, householdId, searchTextForKey(key), { food: true, limit: perKey });
     if (candidates.length) entries.push({ key, candidates });
   }
   if (!entries.length) return result;
@@ -510,9 +578,12 @@ export async function matchIngredientsWithGemini(
   const fmt = (p: ProductSummary) => {
     const price = p.priceCents != null ? `${(p.priceCents / 100).toFixed(2).replace('.', ',')} €` : 'prix inconnu';
     const pack = p.packQty && p.packUnit ? ` ; contenance ${p.packQty} ${p.packUnit === 'piece' ? 'pièce(s)' : p.packUnit}` : '';
-    return `  - id ${p.id} : ${p.label}${p.labelLong && p.labelLong !== p.label ? ` (${p.labelLong})` : ''} ; ${price}${pack} ; rayon ${p.rayon}`;
+    const quality = p.quality ? ` ; gamme ${qualitySummaryFr(p.quality)}` : '';
+    return `  - id ${p.id} : ${p.label}${p.labelLong && p.labelLong !== p.label ? ` (${p.labelLong})` : ''} ; ${price}${pack} ; rayon ${p.rayon}${quality}`;
   };
+  const wishes = describeQualityPrefs(prefs);
   const prompt = [
+    ...(wishes ? [`Préférences de qualité du foyer : ${wishes}.`] : []),
     'Ingrédients à relier :',
     ...entries.map((e) => [`Ingrédient « ${e.key} » :`, ...e.candidates.map((c) => fmt(c.product))].join('\n')),
   ].join('\n\n');

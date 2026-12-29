@@ -42,6 +42,7 @@ export const SETTINGS_DEFAULTS: Required<Omit<HouseholdSettings, 'plannerInstruc
   budgetLevel: 'equilibre',
   autoRecipeImages: false,
   economyMode: false,
+  quality: { priority: 'equilibre' },
   plannerInstructions: '',
 };
 

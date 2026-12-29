@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { PromoBadge } from './PromoBadge';
+import { QualityBadges, qualityBadgeSpecs } from './QualityBadges';
 import { toast } from 'sonner';
 import { ArrowLeft, Plus, RefreshCw } from 'lucide-react';
 import type { ProductSummary, RayonCode } from '@shared/api-types';
@@ -256,6 +257,7 @@ function PickerBody({ onClose, onPick, initialQuery, food }: ProductPickerProps)
 
 function PickerOption({ id, index, product, active, onHover, onPick }: { id: string; index: number; product: ProductSummary; active: boolean; onHover: () => void; onPick: () => void }) {
   const meta = productMetaText(product);
+  const quality = qualityBadgeSpecs(product.quality).length > 0;
   return (
     <li
       id={id}
@@ -273,9 +275,10 @@ function PickerOption({ id, index, product, active, onHover, onPick }: { id: str
       <ProductThumb product={product} size="md" />
       <div className="min-w-0 flex-1">
         <div className="line-clamp-2 text-[15px] leading-snug font-semibold text-ink">{product.label}</div>
-        {(meta || product.custom || product.priceIsEstimate || !product.available) && (
+        {(meta || product.custom || product.priceIsEstimate || !product.available || quality) && (
           <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-ink-soft">
             {meta && <span className="tabular">{meta}</span>}
+            {quality && <QualityBadges quality={product.quality} size="sm" />}
             <ProductBadges product={product} />
           </div>
         )}

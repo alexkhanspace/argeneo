@@ -7,6 +7,7 @@ import { useMarkCooked, useUpdateMeal } from '@/api/queries/weeks';
 import { PersonAvatar } from '@/components/persons/PersonAvatar';
 import { RecipePickerDialog } from '@/components/recipes/RecipePickerDialog';
 import { Badge, Button, LinkButton, MinutesBadge, Sheet, toneSoft } from '@/components/ui';
+import { NutritionPanel, type NutritionPanelPerson } from '@/features/nutrition';
 import { cn } from '@/lib/cn';
 import { formatDateFr, formatEuros, formatTimeFr, NBSP, relativeDayFr, slotLabelLong, todayIso } from '@/lib/format';
 import { useIsMobile } from '@/lib/hooks';
@@ -16,6 +17,7 @@ import { MealKindPicker, MealSettings } from './MealSettings';
 import { MealVisual } from './MealVisual';
 import { capitalize, isCustomDish, isToPlan, KIND_META, mealMinutes, mealRecipe, mealTitle, servingsText, type PersonLite } from './meta';
 import { noteWithoutPromo, useMealPromo } from './promo';
+import { useSwapActions } from './QuickSwap';
 import { SwapPanel } from './SwapPanel';
 
 export interface MealSheetProps {
@@ -64,6 +66,7 @@ function MealSheetBody({ meal, persons, onClose, onMove, onSkip }: MealSheetProp
   const present = active.filter((p) => presentIds.has(p.id));
   const absent = active.filter((p) => !presentIds.has(p.id));
   const feedbackPersons = [...present, ...absent];
+  const nutritionPersons: NutritionPanelPerson[] = present.map((p) => ({ id: p.id, name: p.name, avatar: p.avatar, color: p.color, portionFactor: p.portionFactor ?? 1 }));
   const dayText = capitalize(relativeDayFr(meal.date, today));
   const promo = useMealPromo(meal);
   const note = promo ? noteWithoutPromo(meal.note) : meal.note;
@@ -79,15 +82,9 @@ function MealSheetBody({ meal, persons, onClose, onMove, onSkip }: MealSheetProp
       },
     );
 
-  const pickRecipe = (r: RecipeSummary) =>
-    update.mutate(
-      { id: meal.id, patch: { kind: 'recipe', recipeId: r.id, titleOverride: null }, optimistic: { recipe: r, title: r.title, kind: 'recipe', status: 'planned' } },
-      {
-        onSuccess: (saved) =>
-          saved.status === 'skipped' ? toast.error('Ce repas reste marqué comme non cuisiné : choisissez un autre plat.') : toast.success(`« ${r.title} » est au menu.`),
-        onError: (err) => toast.error(errorMessage(err)),
-      },
-    );
+  // Plat choisi dans les recettes : remplacement immédiat et toast « Remplacé par X — Annuler ».
+  const swapActions = useSwapActions();
+  const pickRecipe = (r: RecipeSummary) => swapActions.pick(meal, r);
 
   // « Replanifier ce repas » : `status: 'planned'` rouvre explicitement le repas (recette conservée).
   // Pas de mise à jour optimiste : l'écran et le message ne changent qu'une fois le serveur d'accord.
@@ -290,8 +287,23 @@ function MealSheetBody({ meal, persons, onClose, onMove, onSkip }: MealSheetProp
         </LinkButton>
       )}
 
+      {recipe && meal.status !== 'skipped' && (
+        <section className="border-t border-line/70 pt-5">
+          <NutritionPanel
+            variant="plain"
+            detail={false}
+            nutrition={meal.nutrition?.perPortion}
+            coverage={meal.nutrition?.coverage}
+            source={meal.nutrition?.source}
+            slot={meal.slot}
+            showLevel={!['dessert', 'starter', 'side', 'snack'].includes(recipe.course)}
+            persons={nutritionPersons.length > 1 ? nutritionPersons : undefined}
+          />
+        </section>
+      )}
+
       {planned && (
-        <SheetSection title={toPlan ? 'Idées de Kourses' : 'Propositions'} icon="💡">
+        <SheetSection title={toPlan ? 'Idées de Kourses' : 'Échanger en un toucher'} icon={toPlan ? '💡' : '🔄'}>
           <SwapPanel meal={meal} />
         </SheetSection>
       )}

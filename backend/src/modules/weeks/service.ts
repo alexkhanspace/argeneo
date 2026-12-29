@@ -25,6 +25,7 @@ import { notFound } from '../../lib/errors';
 import { getProductSummaries } from '../catalog/service';
 import { getHouseholdRow, type HouseholdRow } from '../household/service';
 import { keyOf } from '../recipes/ingredients';
+import { dayNutrition, loadRecipesNutrition, mealNutritionFor } from '../nutrition/service';
 import { getRecipeSummaries } from '../recipes/service';
 import { computeServings, loadAttendance, mealWarnings, presentPersons, resolveServings, roundToQuarter, type AttendanceData } from './attendance';
 import { keysMatch, type ExpiringItem } from './heuristic';
@@ -41,6 +42,9 @@ import { keysMatch, type ExpiringItem } from './heuristic';
  *
  * Présents, portions et avertissements sont calculés à la lecture ; `meals.servings`
  * et `meals.estimated_cost_cents` sont mémorisés à chaque lecture (budget, historique).
+ * Nutrition (module nutrition) : `MealDto.nutrition` (apports d'une portion adulte, d'après le
+ * cache des recettes tenu à jour par getRecipeSummaries) et `WeekDayDto.nutrition` (apports du
+ * jour par personne présente comparés à ses besoins).
  */
 
 export const EXPIRING_DAYS = 4;
@@ -256,6 +260,8 @@ export async function buildWeek(db: Queryable, householdId: Uuid, week: WeekRow,
         )
       : Promise.resolve([]),
   ]);
+  // Après getRecipeSummaries, qui vient de recalculer et mémoriser les apports des recettes.
+  const nutritionByRecipe = await loadRecipesNutrition(db, householdId, recipeIds);
   const feedbackByMeal = new Map<Uuid, FeedbackDto[]>();
   for (const f of feedbackRows) {
     const list = feedbackByMeal.get(f.meal_id) ?? [];
@@ -340,6 +346,7 @@ export async function buildWeek(db: Queryable, householdId: Uuid, week: WeekRow,
             ? { mealId: src.id, date: src.date, slot: src.slot, recipe: srcRecipe }
             : null
           : undefined,
+      nutrition: mealNutritionFor(r.kind, r.recipe_id, src?.kind === 'recipe' ? src.recipe_id : null, nutritionByRecipe),
     };
     if (dto.leftoversOf === undefined) delete dto.leftoversOf;
     meals.push(dto);
@@ -449,7 +456,10 @@ export async function buildWeekDetail(db: Queryable, householdId: Uuid, week: We
     .filter((r) => r.status === 'planned' && r.kind === 'recipe' && r.recipe_id)
     .map((r) => ({ date: r.date, keys: build.ingredientKeys.get(r.recipe_id as Uuid) ?? [] }));
   const [actual, expiring] = await Promise.all([actualCost(db, householdId, week), expiringForMeals(db, householdId, plannedMeals, today)]);
-  const days: WeekDayDto[] = weekDays(week.start_date).map((date) => ({ date, meals: build.meals.filter((m) => m.date === date) }));
+  const days: WeekDayDto[] = weekDays(week.start_date).map((date) => {
+    const meals = build.meals.filter((m) => m.date === date);
+    return { date, meals, nutrition: dayNutrition(build.attendance.persons, meals) };
+  });
   const costs = build.meals.map((m) => m.estimatedCostCents).filter((c): c is number => c != null);
   return {
     id: week.id,

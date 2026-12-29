@@ -26,6 +26,7 @@ import { todayParis } from '../../lib/dates';
 import { badRequest, forbidden, notFound } from '../../lib/errors';
 import { FRESH_PACK } from './fresh-pack';
 import { activePromoSql, effectivePrice, promoColumns, type PromoRow, toProductPromo } from './promo';
+import { classifyQuality } from './quality';
 
 /**
  * Service du catalogue : recherche, prix (source préférée du foyer, repli sur
@@ -37,6 +38,9 @@ import { activePromoSql, effectivePrice, promoColumns, type PromoRow, toProductP
  *
  * Promotions : la promotion d'un résumé est celle de l'offre retenue (même source que le
  * prix) ; `effectivePriceCents` = prix remisé si une remise immédiate est active, sinon le prix.
+ *
+ * Qualité : chaque résumé porte sa gamme et ses labels (`quality`, quality.ts), déduits de l'EAN,
+ * des libellés et du rayon — recherche, fiches, ingrédients, courses, bons plans.
  *
  * Visibilité : un produit du catalogue Leclerc (household_id NULL) est visible de
  * tous ; un produit personnel uniquement de son foyer (sinon 404).
@@ -117,12 +121,13 @@ export function mapProductSummary(row: ProductSummaryRow): ProductSummary {
   const packQty = row.pack_qty == null ? null : Number(row.pack_qty);
   const up = unitPrice(priceCents, packQty, row.pack_unit);
   const promo = row.promo_kind && row.offer_source != null ? toProductPromo(row, priceCents, today()) : null;
+  const rayon = RAYON_BY_CODE.has(row.rayon) ? row.rayon : 'autre';
   return {
     id: Number(row.id),
     ean: row.ean,
     label: row.label,
     labelLong: row.label_long,
-    rayon: RAYON_BY_CODE.has(row.rayon) ? row.rayon : 'autre',
+    rayon,
     isFood: row.is_food,
     imageUrl: row.off_image_url ?? row.image_url ?? null,
     priceCents,
@@ -137,6 +142,7 @@ export function mapProductSummary(row: ProductSummaryRow): ProductSummary {
     priceIsEstimate: row.offer_estimate === true,
     promo,
     effectivePriceCents: effectivePrice(priceCents, promo),
+    quality: classifyQuality({ ean: custom ? null : row.ean, label: row.label, labelLong: row.label_long, rayon, isFood: row.is_food }),
   };
 }
 

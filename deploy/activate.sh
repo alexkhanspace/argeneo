@@ -290,6 +290,12 @@ main() {
   if [[ -x /usr/local/bin/kourses-cli ]]; then
     timeout 90 /usr/local/bin/kourses-cli ai-check 2>&1 | grep -E '^Gemini' | tail -n 1 || warn "Test de Gemini impossible."
   fi
+  # Appels des 3 derniers jours (étiquettes, raisons d'échec, durées : aucune donnée du foyer).
+  if [[ -f "${SCRIPT_DIR}/bin/gemini-journal-summary.mjs" ]]; then
+    journalctl -u kourses-backend --since "-3 days" -o cat 2>/dev/null \
+      | timeout 30 "${NODE_BIN}" "${SCRIPT_DIR}/bin/gemini-journal-summary.mjs" 2>/dev/null \
+      | head -n 20 || warn "Résumé des appels à Gemini impossible."
+  fi
   log "Kourses ${version} est en service."
 }
 

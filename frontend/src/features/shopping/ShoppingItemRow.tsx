@@ -1,12 +1,13 @@
 import { memo, type MouseEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { Archive, Check, CloudOff, Mic, NotebookPen, Pencil, Repeat, Replace, Store, Tag, Trash2, TriangleAlert, Unlink } from 'lucide-react';
+import { Archive, Check, CloudOff, Mic, NotebookPen, Pencil, Repeat, Replace, Scale, Store, Tag, Trash2, TriangleAlert, Unlink } from 'lucide-react';
 import type { ShoppingItemDto, ShoppingPromoAlternative } from '@shared/api-types';
 import { ProductThumb } from '@/components/catalog/ProductThumb';
 import { PromoBadge, promoBadgeText } from '@/components/catalog/PromoBadge';
+import { QualityBadges, qualityBadgeSpecs } from '@/components/catalog/QualityBadges';
 import { Button, Checkbox, DropdownMenu, NumberStepper, Price, type DropdownItem } from '@/components/ui';
 import { cn } from '@/lib/cn';
-import { formatEuros } from '@/lib/format';
+import { formatEuros, NBSP } from '@/lib/format';
 import { dealPurchase, displayLabel, hasDeal, itemRegularCents, leftoverLine, productHint, unitPriceText, usedForText } from './model';
 
 export interface ShoppingItemActions {
@@ -137,6 +138,7 @@ function DealBox({ item, alt, onAdopt, className }: { item: ShoppingItemDto; alt
   const purchase = dealPurchase(alt.reason).text;
   const badge = alt.product.promo?.active ? promoBadgeText(alt.product.promo) : null;
   const name = displayLabel(alt.product.label);
+  const altQuality = qualityBadgeSpecs(alt.product.quality).length > 0;
   return (
     <div onClick={stop} className={cn('cursor-default rounded-2xl border border-tomato/20 bg-tomato-soft/55 px-3 py-2 text-[13px] leading-snug dark:bg-tomato-soft/25', className)} title={alt.reason}>
       <p className="text-ink">
@@ -147,6 +149,7 @@ function DealBox({ item, alt, onAdopt, className }: { item: ShoppingItemDto; alt
             {badge}
           </span>
         )}
+        {altQuality && <QualityBadges quality={alt.product.quality} size="xs" max={3} className="ml-1.5 -translate-y-px align-middle" />}
       </p>
       <div className="mt-1 flex items-center justify-between gap-3">
         <p className="tabular min-w-0 text-ink-soft">
@@ -256,6 +259,9 @@ export const ShoppingItemRow = memo(function ShoppingItemRow({
   const regular = showPrice && !compact && !readOnly ? itemRegularCents(item) : null;
   const leftover = !storeMode && !compact ? leftoverLine(item) : null;
   const deal = !readOnly && !storeMode && !compact && hasDeal(item) ? item.promoAlternative : null;
+  // Qualité du produit (bio, Label Rouge, MDD…) et raison du choix parmi les équivalents (lignes « menu »).
+  const quality = !compact && qualityBadgeSpecs(item.product?.quality).length > 0;
+  const reason = !compact && !storeMode && item.product ? item.choiceReason?.trim() || null : null;
 
   return (
     <div
@@ -307,6 +313,23 @@ export const ShoppingItemRow = memo(function ShoppingItemRow({
                 <p className={cn('mt-0.5 flex min-w-0 items-center gap-1 text-ink-soft', storeMode ? 'text-[15px]' : 'text-[13px]')}>
                   <Store className="size-3.5 shrink-0" aria-hidden="true" />
                   <span className={storeMode ? 'line-clamp-2' : 'truncate'}>{hint}</span>
+                </p>
+              )}
+              {quality && (
+                <QualityBadges
+                  quality={item.product?.quality}
+                  size={storeMode ? 'sm' : 'xs'}
+                  max={storeMode ? 4 : 3}
+                  className={cn('mt-1', item.checked && 'opacity-70')}
+                />
+              )}
+              {reason && (
+                <p className="mt-1 flex min-w-0 items-start gap-1 text-[12px] leading-snug text-ink-soft" title="Pourquoi ce produit parmi les équivalents du catalogue">
+                  <Scale className="mt-px size-3.5 shrink-0" aria-hidden="true" />
+                  <span className="line-clamp-2 min-w-0 break-words">
+                    <span className="sr-only">Pourquoi ce produit{NBSP}: </span>
+                    {reason}
+                  </span>
                 </p>
               )}
             </div>

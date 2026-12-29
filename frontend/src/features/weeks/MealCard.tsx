@@ -3,12 +3,15 @@ import { AlertTriangle, Check, Lock, RotateCcw, Users, X } from 'lucide-react';
 import type { MealDto } from '@shared/api-types';
 import { PersonAvatarStack } from '@/components/persons/PersonAvatar';
 import { Badge, MinutesBadge, Spinner, toneSoft } from '@/components/ui';
+import { NutritionBadge } from '@/features/nutrition';
 import { cn } from '@/lib/cn';
 import { formatEuros, formatNumber, NBSP, slotLabel } from '@/lib/format';
 import { slotEmoji, slotTone } from '@/lib/visual';
 import { MealVisual } from './MealVisual';
 import { isPastDay, isToPlan, KIND_META, mealMinutes, mealSlotHeading, mealTitle, ratingMeta, type PersonLite } from './meta';
 import { mealPromoText, noteWithoutPromo, useMealPromo } from './promo';
+import { SwapButton } from './QuickSwap';
+import { canQuickSwap } from './swap';
 
 export interface MealCardProps {
   meal: MealDto;
@@ -134,11 +137,19 @@ function SlotChip({ meal, className }: { meal: MealDto; className?: string }) {
   );
 }
 
-/** Coût et portions : « 3,40 € · 4,25 parts ». */
-function MealMeta({ meal, persons, compact }: { meal: MealDto; persons: PersonLite[]; compact?: boolean }) {
+/** Entrée, dessert, accompagnement, goûter : la pastille kcal reste neutre (pas un repas complet). */
+const PARTIAL_COURSES = ['dessert', 'starter', 'side', 'snack'];
+
+/** Pastille « 🔥 620 kcal » d'une portion adulte du plat (rien sans valeurs). */
+export function MealKcal({ meal, size = 'xs', className }: { meal: MealDto; size?: 'xs' | 'sm' | 'md'; className?: string }) {
+  if (!meal.nutrition || meal.status === 'skipped') return null;
+  const course = meal.recipe?.course ?? meal.leftoversOf?.recipe?.course;
+  return <NutritionBadge value={meal.nutrition} slot={meal.slot} size={size} tone={course && PARTIAL_COURSES.includes(course) ? 'neutral' : 'auto'} className={className} />;
+}
+
+/** Temps, coût et kcal : « ⏱ 25 min · 3,40 € · 🔥 620 kcal » (+ présents si `presence`). */
+function MealMeta({ meal, persons, compact, presence = true }: { meal: MealDto; persons: PersonLite[]; compact?: boolean; presence?: boolean }) {
   const minutes = mealMinutes(meal);
-  const present = presentPersons(meal, persons);
-  const showServings = meal.kind === 'recipe' && !!meal.recipe && meal.servings > 0;
   return (
     <div className={cn('flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 text-ink-soft', compact ? 'text-xs' : 'text-[13px]')}>
       {minutes !== null && <MinutesBadge minutes={minutes} variant="plain" fastUnder={30} className={compact ? 'h-auto text-xs' : 'h-auto text-[13px]'} />}
@@ -148,6 +159,18 @@ function MealMeta({ meal, persons, compact }: { meal: MealDto; persons: PersonLi
           {formatEuros(meal.estimatedCostCents)}
         </span>
       )}
+      <MealKcal meal={meal} size={compact ? 'xs' : 'sm'} />
+      {presence && <MealPresence meal={meal} persons={persons} compact={compact} />}
+    </div>
+  );
+}
+
+/** Portions et présents : « 👥 4,25 » + avatars (+ invités), ou « Personne à la maison ». */
+function MealPresence({ meal, persons, compact }: { meal: MealDto; persons: PersonLite[]; compact?: boolean }) {
+  const present = presentPersons(meal, persons);
+  const showServings = meal.kind === 'recipe' && !!meal.recipe && meal.servings > 0;
+  return (
+    <span className={cn('inline-flex min-w-0 items-center gap-2.5 text-ink-soft', compact ? 'text-xs' : 'text-[13px]')}>
       {showServings && (
         <span className="tabular inline-flex items-center gap-1">
           <Users className="size-3.5" aria-hidden="true" />
@@ -163,7 +186,7 @@ function MealMeta({ meal, persons, compact }: { meal: MealDto; persons: PersonLi
       ) : (
         meal.status === 'planned' && <span className="text-xs font-semibold text-ink-faint">Personne à la maison</span>
       )}
-    </div>
+    </span>
   );
 }
 
@@ -215,6 +238,7 @@ export function MealRow({ meal, persons, today, onOpen, onToggleCooked, cookPend
   const skipped = meal.status === 'skipped';
   const past = isPastDay(meal.date, today);
   const quickCook = !!onToggleCooked && canQuickCook(meal, today);
+  const swappable = canQuickSwap(meal, today);
   return (
     <article
       className={cn(
@@ -249,10 +273,24 @@ export function MealRow({ meal, persons, today, onOpen, onToggleCooked, cookPend
             {mealTitle(meal)}
           </h3>
         {toPlan ? (
-          <p className="line-clamp-2 text-[13px] text-ink-soft">{meal.note ?? (past ? 'Rien de noté pour ce repas.' : 'Toucher pour choisir un plat')}</p>
+          <>
+            <p className="line-clamp-2 text-[13px] text-ink-soft">{meal.note ?? (past ? 'Rien de noté pour ce repas.' : 'Toucher pour choisir un plat')}</p>
+            {swappable && (
+              <div className="mt-1 flex">
+                <SwapButton meal={meal} variant="row" />
+              </div>
+            )}
+          </>
         ) : (
           <>
-            <MealMeta meal={meal} persons={persons} />
+            <MealMeta meal={meal} persons={persons} presence={!swappable} />
+            {/* Bouton à gauche : le micro flottant (en bas à droite) ne le masque jamais. */}
+            {swappable && (
+              <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
+                <SwapButton meal={meal} variant="row" />
+                <MealPresence meal={meal} persons={persons} compact />
+              </div>
+            )}
             {meal.note && <MealNote meal={meal} />}
           </>
         )}
@@ -297,7 +335,10 @@ export function MealFeature({ meal, persons, today, onOpen, onToggleCooked, cook
       </div>
       <div className="flex flex-col gap-2 px-4 pt-3 pb-3.5">
         <MealMeta meal={meal} persons={persons} />
-        <MealBadges meal={meal} />
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
+          <SwapButton meal={meal} variant="feature" />
+          <MealBadges meal={meal} />
+        </div>
         {meal.note && <MealNote meal={meal} />}
       </div>
     </article>
@@ -385,6 +426,7 @@ export function MealTile({ meal, persons, today, onOpen, onToggleCooked, cookPen
           <div className="mt-auto flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-ink-soft">
             {minutes !== null && <MinutesBadge minutes={minutes} variant="plain" className="h-auto text-[11px] [&_svg]:size-3" />}
             {meal.estimatedCostCents !== null && <span className="tabular font-semibold text-ink">{formatEuros(meal.estimatedCostCents)}</span>}
+            <MealKcal meal={meal} />
             {meal.status === 'cooked' && <span className="font-bold text-basil-ink">✓ Cuisiné</span>}
             {skipped && <span className="font-semibold">{meal.skippedAction === 'postponed' ? 'Reporté' : 'Annulé'}</span>}
             {meal.kind === 'leftovers' && <span className="font-semibold text-saffron-ink">Restes</span>}
@@ -396,6 +438,7 @@ export function MealTile({ meal, persons, today, onOpen, onToggleCooked, cookPen
             {meal.guests > 0 && <span className="tabular text-[11px] font-semibold text-ink-soft">+{meal.guests}</span>}
           </div>
         )}
+        {canQuickSwap(meal, today) && <SwapButton meal={meal} variant="tile" className={toPlan ? 'mt-auto' : 'mt-1'} />}
       </div>
     </article>
   );

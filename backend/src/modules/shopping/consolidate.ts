@@ -4,7 +4,7 @@ import { rayonFromLabel } from '../../domain/rayons';
 import { convertBase, formatBaseQuantity, packagesFor, round, type PackInfo } from '../../domain/units';
 import { agreeName, formatQuantityFr, gramsPerPieceFor, tidyName, unitLabel } from '../recipes/ingredients';
 import { effectiveGramsPerPiece, herbFromGrams, herbGrams, herbPieceGrams, isFreshHerbKey } from '../recipes/pricing';
-import { choosePurchase, linePrice, packFor, purchaseOption, type PurchaseInfo, type PurchaseNeed } from './purchase';
+import { choosePurchase, CONFIRMED_CHOICE_REASON, linePrice, packFor, purchaseOption, type PurchaseInfo, type PurchaseNeed } from './purchase';
 
 export { linePrice, packFor } from './purchase';
 
@@ -537,12 +537,14 @@ export function consolidateShopping(meals: readonly ConsolidateMeal[], opts: Con
     const equivalents = g.product && candidates?.some((p) => p.id === g.product?.id) ? candidates : null;
     let purchaseGpp = b.gpp;
     let scale = 1;
+    let choiceReason: string | null = null;
     if (g.product && remaining != null && remaining > 0 && b.unit) {
       const need: PurchaseNeed = { qty: remaining, unit: b.unit, gramsPerPiece: b.gpp, displayUnit, herbKey, pieces: pieces ? { ...pieces, key: keys[0] ?? null } : null };
       // Lien non confirmé : produit le moins cher en caisse pour le besoin de la semaine (le produit lié
       // reste celui des portions) ; sinon le produit lié, compté avec le poids d'une pièce qui lui est propre.
       const choice = equivalents && !g.confirmed ? choosePurchase(need, g.product, equivalents) : purchaseOption(need, g.product);
       if (choice) {
+        choiceReason = g.confirmed ? CONFIRMED_CHOICE_REASON : (choice.reason ?? null);
         scale = choice.lineQty / remaining;
         purchaseGpp = choice.gramsPerPiece;
         draft.product = choice.product;
@@ -578,6 +580,7 @@ export function consolidateShopping(meals: readonly ConsolidateMeal[], opts: Con
         displayUnit,
         herbKey,
         pieces,
+        ...(choiceReason ? { choiceReason } : {}),
       },
     });
   }

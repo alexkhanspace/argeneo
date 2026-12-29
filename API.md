@@ -78,6 +78,14 @@ et propose le mode manuel).
     `weekdayMaxMinutes` et `weekendMaxMinutes` entiers 5–600, `newRecipesPerWeek` 0–7,
     `shoppingDay` 1–7 (1 = lundi), `plannedLeftovers`, `autoRecipeImages` et `economyMode` (mode économies par défaut du menu) booléens,
     `budgetLevel` `economique` | `equilibre` | `confort`, `plannerInstructions` ≤ 1000 caractères.
+  - `settings.quality` (`QualityPreferences`, qualité des produits choisis) : objet **strict** (clé inconnue →
+    `400` « réglage de qualité inconnu (…) »), **fusionné** avec les préférences existantes (une clé à `null` la
+    supprime, `quality: null` revient aux valeurs par défaut) ; la priorité est toujours renseignée après fusion.
+    `priority` `prix` | `equilibre` (défaut) | `qualite` ; `bio` `jamais` | `fruits_legumes` | `quand_possible` |
+    `toujours` (absent : pas de préférence) ; `avoidPremierPrix`, `preferLabelRouge` (viandes et volailles),
+    `preferMdd` booléens. Un changement effectif **oublie les liens ingrédient → produit automatiques** (`auto`,
+    `gemini`, non confirmés) du foyer : ils sont recherchés à nouveau selon les nouvelles préférences ; les liens
+    confirmés restent. Effet : voir « Qualité des produits » (catalogue) et « Produit acheté » (courses).
 - `POST /api/household/invite/regenerate` : owner uniquement (`403` sinon) ; l'ancien code
   d'invitation cesse aussitôt de fonctionner.
 - `GET /api/household/budget-advice` (`BudgetAdvice`) — **repère indicatif** :
@@ -220,6 +228,40 @@ Règles :
     coût par portion en promotion croissant ; `normalCostCents − dealCostCents = savingsCents`.
   - Réutilisable : `computeRecipePromoSavings(db, hid, recipes)` (économie par recette, planning et changement de
     plat), `loadPromoOffers`, `promptOffers` / `offerPromptLine` (lignes de prompt Gemini).
+- **Qualité des produits** (`ProductSummary.quality`, type `ProductQuality`, `modules/catalog/quality.ts`) — sur
+  **tous** les résumés (recherche, fiches, candidats d'ingrédients, courses, bons plans), déduite de l'EAN, des
+  libellés et du rayon (fonction pure `classifyQuality`) :
+  - `tier` : `premier_prix` (EAN `345097…`, « ECO+ », « ECO + », « EC+ », « E+ », « ECO » final hors Alter Eco) ;
+    `mdd` (EAN `35647…` = marques E.Leclerc, « MR », « M.R. », « MARQUE REPERE », gammes Délisse, Notre Jardin /
+    « NJ », Douceur du Verger / « DDV », Turini, Jafaden, Tokapi, Saint Azay, P'tit Déli, Tradilège…) ; `premium`
+    (Nos Régions ont du Talent : EAN `3564709…` ou « NRT » ; Label Rouge ; fermier ; « PRESTIGE », « GRAND CRU »,
+    « PREMIUM ») ; sinon `marque` (marque nationale **ou produit standard sans marque**, ex. légumes en vrac) ;
+  - `labels` (ordre fixe) : `bio` (« BIO », « BIOLOGIQUE », Bio Village = EAN `3564707…`, « AB* » ; « AB » seul est
+    ambigu : « PEC/AB » = pêche/abricot), `label_rouge` (« LABEL ROUGE », « LR », « L.RGE », « LAB RGE »…, alimentaire
+    seulement), `aop_igp` (AOP, AOC, IGP, IGPSO, DOP), `fermier` (volailles, œufs, viandes, fromages, et volailles
+    de Loué ; pas une « poêlée fermière »), `plein_air` (« PLEIN AIR », « P.AIR »), `msc` (pêche ou aquaculture
+    responsable : MSC, ASC), `local` (« ALLIANCE LOCALE », « PRODUIT LOCAL »…) ;
+  - `brand` : marque E.Leclerc reconnue (« Marque Repère », « Eco+ », « Bio Village », « Nos Régions ont du
+    Talent », « Délisse »…) ; `storeBrand: true` pour toute marque du distributeur (un produit Marque Repère Label
+    Rouge est `premium` et `storeBrand`).
+  - Mesure sur l'export de Belfort (34 501 produits alimentaires disponibles, EAN uniques) : marque 83,5 %, mdd
+    13,0 %, premier prix 1,8 %, haut de gamme 1,7 % ; labels : AOP/IGP 7,6 %, bio 5,9 %, MSC/ASC 0,5 %, Label Rouge
+    0,3 %, fermier 0,2 %, plein air 0,1 %.
+  - **Préférences du foyer** (`settings.quality`) : chaque produit alimentaire reçoit un **bonus** = surcoût accepté
+    (`qualityBonus`) ; un produit au bonus b est préféré tant qu'il coûte moins de (1 + b) fois l'autre.
+    Priorité `prix` : aucun bonus (le moins cher). `equilibre` : premier prix −6 %, haut de gamme +4 %, chaque label
+    +3 à 4 % (plafond +10 %). `qualite` : premier prix −30 %, marque +5 %, haut de gamme +25 %, Label Rouge +30 %,
+    bio / AOP / fermier / plein air +20 %, MSC / local +12 % (plafond +60 %). Préférences explicites (en plus) :
+    bio `toujours` ou `fruits_legumes` (rayon fruits et légumes) +80 %, `quand_possible` +35 %, `jamais` −30 % ;
+    `preferLabelRouge` (boucherie, et charcuterie / surgelés de viande ou volaille) Label Rouge +80 %, à défaut
+    fermier +35 % ; `preferMdd` marque distributeur hors premier prix +15 % ; `avoidPremierPrix` −50 %. Bonus total
+    borné à [−60 %, +100 %]. Appliqué au **lien automatique** ingrédient → produit (moins cher au kilo corrigé :
+    prix / (1 + bonus)) et au **produit acheté** (voir Courses). Recherche élargie (14 candidats au lieu de 8) quand
+    le foyer demande du bio, du Label Rouge ou la priorité qualité : seuls les candidats supplémentaires nettement
+    favorisés (bonus ≥ 15 %) sont ajoutés. Gemini (rapprochement) reçoit la gamme de chaque candidat et les
+    préférences explicites du foyer.
+  - Limite connue : beaucoup de fruits et légumes bio du magasin sont vendus au poids sans contenance dans l'export
+    (non chiffrables) : ils ne peuvent pas être comparés ni retenus.
 - Services réutilisables (`modules/catalog/service.ts`) : `getPriceSource`, `getProductSummaries`,
   `searchProducts`, `findProductCandidates` (rapprochement ingrédient → produit, produits bruts privilégiés),
   `mapProductSummary`, `getProductDetail`, `listPromos`. Promotions (fonctions pures) : `modules/catalog/promo.ts`
@@ -284,6 +326,30 @@ Règles :
   comptent pour leur coût quand il est connu. `costCoverage` (0–1) = part des ingrédients principaux (hors facultatifs et
   produits de base) chiffrée. `costCents`/`costPerServingCents` : pour `servings` portions (cache `recipes.cost_cents` mis à
   jour) ; `scaledCostCents` : pour `scaledServings`. Quantités, `display` et coûts des ingrédients sont mis à l'échelle de `?servings=`.
+- **Valeurs nutritionnelles** (`nutritionPerServing`, module `nutrition`) : calculées d'après les ingrédients à chaque calcul
+  de coût (liste, détail, semaine, pack de démarrage), par portion : `kcal` (entier), `proteins`, `carbs`, `sugars`, `fat`,
+  `saturatedFat`, `fiber` (g, 1 décimale), `salt` (g, 2 décimales).
+  - Valeurs d'un ingrédient : **table de référence** (`modules/nutrition/data.ts`, ≈ 270 ingrédients courants, valeurs
+    moyennes pour 100 g de type Ciqual ; reconnaissance par clé d'ingrédient et synonymes, la plus longue l'emporte :
+    « pomme de terre » avant « pomme », précisions lues dans la clé : « lait entier », « crème légère », « bœuf haché 5 % »),
+    sinon valeurs du **produit Leclerc associé** (`products.nutrition`, export ou Open Food Facts, pour 100 g ou 100 ml,
+    écartées si invraisemblables), sinon inconnues.
+  - Poids : g ; ml × densité de l'ingrédient (huile 0,92, farine 0,55, sucre 0,85…) ; pièces × poids d'une pièce (saisi,
+    poids d'un conditionnement connu de la table — boîte de thon égoutté 110 g, tranche de pain 35 g —, taille d'un élément
+    du produit, estimation). Part comestible des pièces (épluchures, coquille de l'œuf) et des viandes avec os (poulet
+    entier 65 %) ; gros sel et sel « pour l'eau de cuisson » comptés à 20 %, huile de friture à 12 %. Facultatifs exclus.
+  - Couverture = part du poids des ingrédients (hors eau et facultatifs) dont les valeurs sont connues ; un ingrédient
+    principal sans quantité compte pour 50 g non chiffrés ; sel, épices et herbes sans quantité sont ignorés.
+  - Cache : `recipes.nutrition_computed` / `nutrition_coverage` / `nutrition_computed_at` (migration 091) reçoivent chaque
+    calcul ; `nutrition_per_serving` (valeur renvoyée) reçoit le calcul si la couverture atteint **70 %** (sinon `null`),
+    **sauf valeur saisie** : une valeur fournie en `POST`/`PUT` (à la main, ou estimée par Gemini) différente du dernier
+    calcul n'est jamais remplacée. Le détail renvoyé tel quel en `PUT` (valeur égale au dernier calcul) reste « calculé ».
+  - `nutritionCoverage` / `nutritionSource` (`computed` | `recipe`) : définis dans `RecipeDetail`, remplis quand
+    `getRecipeDetail` utilise `computeRecipeCost(...).nutrition` (voir Services).
+  - Pack de démarrage (kcal / protéines par portion) : carbonara 608 / 30 g, gratin dauphinois 537 / 12 g, poulet rôti 742 /
+    52 g, quiche lorraine 597 / 18 g, chili 744 / 39 g, soupe 178 / 5 g, omelette 204 / 15 g, croque-monsieur 400 / 22 g,
+    hachis parmentier 706 / 34 g, niçoise 342 / 20 g, lasagnes 977 / 48 g, crêpes 464 / 18 g, curry de lentilles 721 / 23 g,
+    saumon et riz ≈ 540 / 31 g, tarte aux pommes 435 / 4 g, risotto 502 / 14 g (couverture 100 %).
 - **Produit associé à un ingrédient** (`ingredient_product_links`, par foyer) : 1) lien mémorisé ; 2) sinon rapprochement
   automatique (`source: 'auto'`, non confirmé) : parmi les meilleurs candidats du catalogue (produits bruts, rayon attendu),
   **le moins cher au kilo, au litre ou à la pièce** est retenu, en écartant les variantes non demandées (allégé, sans sel,
@@ -332,6 +398,14 @@ Règles :
   - `modules/recipes/cost.ts` : `computeRecipeCost(db, hid, recipeId, servings?)` → `{ costCents, perServingCents, coverage,
     baseCostCents, servings, ingredients }`, `getScaledIngredients(db, hid, recipeId, servings)` → `IngredientDto[]`,
     `getScaledIngredientsBatch(db, hid, [{ recipeId, servings }])` → `IngredientDto[][]`, `computeRecipeCosts` (lot) ;
+    `computeRecipeCost(...).nutrition` = `{ computed, computedCoverage, perServing, coverage, source }` (valeur affichée :
+    saisie complétée par le calcul, sinon calcul si couverture ≥ 70 %) ;
+  - `modules/nutrition/service.ts` : `computeRecipeNutrition(db, hid, recipeId, servings?)` → `{ baseServings, servings,
+    perServing, coverage, total (pour servings portions), gramsPerServing, shown, shownCoverage, source, ingredients }`
+    (détail par ingrédient : entrée de la table ou produit, grammes, kcal ; met le cache à jour ; `404` hors foyer),
+    `loadRecipesNutrition(db, hid, recipeIds)` → `Map<id, MealNutrition>` (d'après le cache), `mealNutritionFor`,
+    `dayNutrition(persons, meals)` ; fonctions pures dans `modules/nutrition/compute.ts` (`findNutritionEntry(key)`,
+    `ingredientGrams`, `computeNutritionFromRows`, `dayNutritionPerPerson`, `SLOT_SHARE`, `NUTRITION_MIN_COVERAGE`) ;
   - `modules/recipes/matching.ts` : `matchIngredient(db, hid, key, { gramsPerPiece?, baseUnit? })`, `ensureIngredientLinks`,
     `matchIngredientsWithGemini(db, hid, keys)` ;
   - `modules/recipes/draft.ts` : `recipeDraftJsonSchema`, `parseRecipeDraft(value, { origin? })`, `RECIPE_DRAFT_GUIDE`
@@ -380,6 +454,19 @@ absence d'un autre foyer → `404` ; `:id` non UUID ou date invalide → `400`.
   préférée) × `servings` / portions de la recette ; `null` pour les restes, sorties, repas libres, repas
   reportés (comptés à leur nouvelle date) et repas sans personne. Mémorisé dans `meals.estimated_cost_cents`
   (et `meals.servings`) à chaque lecture. Total de la semaine = somme des coûts connus (`null` si aucun).
+- **Valeurs nutritionnelles d'un repas** (`MealDto.nutrition`, `MealNutrition`) : apports d'une portion adulte
+  (`perPortion`, mêmes champs que `nutritionPerServing` de la recette), `coverage` (0–1 ; 1 pour une valeur saisie) et
+  `source` (`computed` : calcul d'après les ingrédients ; `recipe` : valeur saisie sur la recette, complétée par le calcul
+  pour les nutriments qu'elle ne donne pas). Repas « restes » : recette d'origine. `null` sans recette (sortie, repas
+  libre, à planifier) ou si moins de 70 % du poids des ingrédients est chiffré. Présent aussi sur `GET`/`PATCH /meals/:id`.
+- **Apports du jour par personne** (`WeekDayDto.nutrition.perPerson[]`, `PersonDayNutrition`, ordre du foyer) : pour
+  chaque personne active présente à au moins un repas chiffré (prévu ou cuisiné, repas sautés exclus) : `kcal`,
+  `proteins`, `carbs`, `sugars`, `fat`, `saturatedFat`, `fiber`, `salt` = Σ `perPortion` × `portionFactor` de la personne ;
+  `kcalTarget` = `kcalPerDay` × `targetShare` (arrondi à 10 kcal), où `targetShare` = Σ des parts des créneaux comptés
+  (petit-déjeuner 0,25, midi 0,35, soir 0,30 : midi + soir = 0,65 ; le reste — goûter — n'est pas planifié) ;
+  `mealCount` (repas comptés), `missingMeals` (repas où la personne est présente sans valeurs : extérieur, libre, à
+  planifier, recette non chiffrée — exclus de la cible), `kcalPerDay`, `portionFactor`. `nutrition: null` si aucun repas
+  du jour n'est chiffré.
 - `actualCostCents` : dépenses (`expenses`) rattachées à la semaine (`week_id`), ou sans semaine et datées
   du lundi au dimanche ; `null` sans dépense.
 - Compteurs : `mealCount` = repas avec une recette (tous statuts), `cookedCount`, `skippedCount`,
@@ -447,7 +534,42 @@ absence d'un autre foyer → `404` ; `:id` non UUID ou date invalide → `400`.
   Hors mode économies : léger bonus promotion dans l'heuristique (0,75 point au plus) et « 2 recettes profitent
   des promos : −1,10 €. » en fin de notes quand c'est le cas. Note du repas : « En promotion cette semaine :
   lardons fumés (−0,80 €). ». Économie d'une recette : voir **Bons plans** (`GET /api/deals`).
-- Les repas remplis repassent `planned` (note = justification). Événements `menu_generated` (`economy` en plus) (et
+- **Consignes** (`instructions` de la demande + `settings.plannerInstructions`) — lues par un parseur français
+  déterministe (`weeks/constraints.ts`), avec ou sans IA, et appliquées comme des **règles** :
+  - comprises : protéines (viande, porc, bœuf, poulet/volaille, agneau, poisson, fruits de mer, œufs, « viande
+    ou poisson »), régimes (végétarien, végan, « un repas sans viande »), légumes, types de plat (soupe, salade,
+    pizza, pâtes, gratin, raclette…), mots d'ingrédients des recettes du foyer (« pas de champignons »), temps
+    (« rapide », « rien de long », « max 30 min »), budget (« petit budget » ⇒ mode économies), restes (« un
+    plat à base de restes », « pas de restes »), repas à l'extérieur / libre (« resto samedi soir ») ; créneaux :
+    jours, midi/soir/petit-déjeuner, « en semaine », « le week-end », « tous les jours », « à chaque repas »,
+    « sauf le lundi », « du lundi au jeudi », prénom (« pas de poisson pour Margaux » : seulement quand elle est
+    présente) ; quantités : chaque repas du créneau, « deux fois », « une fois par jour cité » (« poisson le
+    vendredi »), « pas plus de deux fois » ; négations (« pas de », « sans », « jamais », « ne … plus »), « moins
+    de » / « éviter », « plus de » / « plutôt », « pas de pâtes deux jours de suite » ; fautes courantes et
+    absence d'accents tolérées ;
+  - application (heuristique) : interdiction ⇒ recettes exclues ; exigence ⇒ candidats filtrés (repas
+    désignés et répartis pour « poisson le vendredi » ou « poulet deux fois », recettes rares réservées aux
+    repas qui en ont besoin) ; en dernier recours, une recette déjà au menu revient (la moins utilisée puis la
+    moins récente, jamais la veille, le jour même ni le lendemain), sinon les restes de la veille, sinon
+    l'exigence la moins prioritaire est relâchée ; temps, espacement et limites sont levés seulement s'ils
+    vident la liste ; préférences / « à éviter » = bonus / malus ; plat demandé absent des recettes ⇒ repas noté
+    tel quel (`titleOverride`, ex. « Raclette ») ; jamais d'entorse aux allergies et régimes des présents ;
+  - priorités : consignes de la semaine > consignes permanentes, puis la plus précise (« végétarien le lundi »
+    l'emporte sur « viande à chaque repas » le lundi) ;
+  - Gemini : section « Consignes à respecter strictement » + règles par repas (« consignes : viande
+    obligatoire ; interdit : porc ; 30 min maximum ») ; sa réponse est **vérifiée** : repas non conformes,
+    quantités non tenues, limites dépassées ou pâtes deux jours de suite ⇒ refusés (« consigne non respectée »)
+    et recalculés par l'heuristique ;
+  - `generationNotes` : explications (« « viande à chaque repas » : 7 recettes avec viande pour 14 repas, 7
+    plats reviennent une deuxième fois (jamais deux jours de suite) — ajoutez des recettes avec viande pour plus
+    de variété. », « « végétarien le lundi » l'emporte sur « viande à chaque repas » pour 2 repas. ») puis
+    « Consignes comprises : viande à chaque repas ; rapide le mercredi. » et « Consigne non comprise : « … » »
+    (avec Gemini : « Transmis tel quel à l'assistant (sans vérification automatique) : « … ». ») ; note du repas
+    répété : « Déjà au menu lundi midi : plat servi une deuxième fois pour respecter « viande à chaque repas ». » ;
+  - réponse : `understoodInstructions` (résumés) et `ignoredInstructions` (texte saisi) — champs de la réponse
+    de génération uniquement (pas de `GET /weeks/:start`).
+- Les repas remplis repassent `planned` (note = justification). Événements `menu_generated` (`economy`,
+  `understoodInstructions`, `ignoredInstructions` en plus) (et
   `recipe_created` pour chaque nouvelle recette ; rapprochements produits et photo automatique
   — `autoRecipeImages` — en tâche de fond).
 
@@ -474,6 +596,20 @@ absence d'un autre foyer → `404` ; `:id` non UUID ou date invalide → `400`.
   `reason` en français (« Prête en 25 min (au lieu de 55 min). », « 1,20 € la portion au lieu de 2,10 €. »),
   `estimatedCostCents` = coût par portion × portions. Pour appliquer : `PATCH /api/meals/:id { recipeId }`,
   ou `POST /api/recipes` (brouillon) puis `PATCH`. Limité à 20 demandes par minute et par adresse IP.
+  **Consignes** : celles de la dernière génération complète de la semaine (événement `menu_generated`), les
+  consignes permanentes (`settings.plannerInstructions`) et `instructions` sont appliquées — recettes interdites
+  jamais proposées, recettes conformes aux exigences du repas (« viande à chaque repas », temps max, exigence
+  tenue par le plat actuel comme « poisson le vendredi ») en premier ; une recette hors consigne n'arrive qu'en
+  dernier recours, avec la raison « Ne respecte pas la consigne « … ». » ; l'idée Gemini est vérifiée de même.
+  `nutrition` (facultatif, `MealNutrition` d'une portion adulte de la recette proposée) : quand il est absent, le
+  front lit `RecipeDetail.nutritionPerServing` (recette du foyer) ou `draft.nutritionPerServing` (idée Gemini).
+  **Échange en un clic (front, page Semaine)** : les filtres rapides envoient `mode` + `instructions` —
+  « Au hasard » `other`, « Moins cher » `cheaper`, « Plus rapide » `faster`, « Plus léger » `healthier`,
+  « Utiliser le placard » `use_expiring`, « Avec viande » `other` + « viande <jour> <midi|soir|matin> »,
+  « Végétarien » `other` + « végétarien <jour> <midi|soir|matin> » (consigne datée : plus précise que les
+  consignes de la semaine, elle l'emporte sur « viande à chaque repas »). Les propositions du jour et du
+  lendemain sont préchargées (cache 10 min, clé `['meal-swap', mealId, contenu, mode, instructions]`) ;
+  l'adoption est optimiste et « Annuler » rétablit l'ancien contenu via `PATCH /api/meals/:id`.
 - `POST /api/meals/:id/cooked` : `true` → `cooked` + `cookedAt` (événement `meal_cooked`) ; `false` → `planned`.
   `400` pour un repas sans recette, à l'extérieur ou libre ; `409` pour un repas « non cuisiné ».
 - `POST /api/meals/:id/skip` (« prévu mais pas cuisiné », repas `planned` avec recette ; `409` sinon) :
@@ -600,6 +736,24 @@ personnel d'un autre foyer → `404` ; `:id` non UUID ou date invalide → `400`
   2,5 kg à 2,99 € ; 1,2 kg → le sac de 2,5 kg (2,99 € contre 2 × 1,49 €). Un besoin **compté en pièces** (« 1 poulet »)
   prend le poids d'une pièce propre à chaque produit (poulet entier de 1,3 kg = 1 paquet, pas un carton de 10 kg).
   Un lien confirmé est toujours acheté tel quel. Produit lié non chiffrable (sans contenance) : conservé.
+  **Préférences de qualité** du foyer (`settings.quality`, défaut `equilibre`) : les équivalents sont marqués des
+  préférences (`findEquivalentProducts`) et `choosePurchase` minimise « montant en caisse / (1 + bonus) » (bonus :
+  voir « Qualité des produits », catalogue) ; un bonus positif est ignoré si le produit coûte plus de **6 €**
+  (préférence générale) ou **15 €** (bio, Label Rouge, MDD demandés) de plus que le moins cher pour la ligne ; à 5 %
+  près, le plus fort bonus puis le moins cher au kilo. Sans préférences (`prix`), le choix est celui du prix seul.
+  Mesure (stack de dev, vrai catalogue de Belfort, 4 personnes, 14 repas, 46 lignes) : `prix` 127,83 € (6 premiers
+  prix, 1 bio) ; `equilibre` 127,87 € ; `equilibre` + bio fruits et légumes 128,27 € ; `qualite` 134,99 € (1 premier
+  prix, 8 bio, 3 haut de gamme) ; `qualite` + bio F&L + Label Rouge + sans premier prix 135,99 € (0 premier prix).
+- **Raison du choix** (`ShoppingItemDto.choiceReason`, lignes « menu ») : « Le moins cher pour 600 g », « Le moins
+  cher au kilo pour 1,2 kg (+0,05 €) », « Bio, comme vous le préférez pour les fruits et légumes (+0,60 €) »,
+  « Label Rouge, comme vous le préférez pour les viandes et volailles (+3,50 €) », « Fermier, à défaut de Label
+  Rouge (+2,50 €) », « Marque Repère, comme vous le préférez (+0,10 €) », « Premier prix écarté, comme vous le
+  préférez (+0,10 €) », « Bio plutôt que le premier prix, comme vous le préférez (+0,50 €) », « Qualité
+  privilégiée : AOP/IGP (+1,20 €) », « Mieux que le premier prix pour 0,03 € de
+  plus », « Le moins cher pour 1 kg (le bio coûtait 2,70 € de plus) », « Seul produit équivalent trouvé (pas de
+  version bio disponible) » ; lien confirmé : « Votre produit pour cet ingrédient » (`CONFIRMED_CHOICE_REASON`).
+  Calculée par `choosePurchase` (`PurchaseOption.reason`) et enregistrée dans `purchase_info.choiceReason`
+  (`readPurchaseInfo`). Absente des lignes saisies à la main et des lignes générées avant ce champ.
 - **Ligne « menu »** : `neededQty`/`baseUnit` = besoin restant ; `packages` = `packagesFor` (tolérance 8 %, produit
   vendu à la pièce = 1 pièce), sinon 1 ; `quantityText` lisible : « 2 paquets · 750 g nécessaires (250 g au placard) »,
   « 1 paquet · 11 gousses nécessaires », « 3 pièces · 3 poivrons nécessaires » (besoin exprimé dans l'unité de la
