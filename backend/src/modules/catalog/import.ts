@@ -635,24 +635,17 @@ export async function runCatalogImport(
     }
     await db.exec('ANALYZE products');
     await db.exec('ANALYZE product_offers');
-    const done = await db.one<CatalogImportRow>(
-      `UPDATE catalog_imports SET status = 'done', finished_at = now(), retired_offers = $2,
-              rows_total = $3, rows_imported = $4, rows_skipped = $5, price_changes = $6,
-              new_products = $7, unavailable_rows = $8, sources = $9::text[], heartbeat_at = now()
-       WHERE id = $1 RETURNING *`,
-      [importId, retired, c.total, c.imported, c.skipped, c.priceChanges, c.newProducts, c.unavailable, sources],
-    );
-    const dto = mapImport(done);
-    opts.onProgress?.(dto);
+    // Événement de l'historique AVANT de marquer l'import terminé (un client qui voit « done » le trouve).
     if (opts.userId) {
       const u = await db.maybeOne<{ household_id: Uuid }>('SELECT household_id FROM users WHERE id = $1', [opts.userId]);
+      const row = await db.maybeOne<{ source: string }>('SELECT source FROM catalog_imports WHERE id = $1', [importId]);
       if (u) {
         await logEvent(db, {
           householdId: u.household_id,
           userId: opts.userId,
           type: 'catalog_imported',
           payload: {
-            source: dto.source,
+            source: row?.source ?? null,
             sources,
             importId,
             rowsImported: c.imported,
@@ -662,6 +655,15 @@ export async function runCatalogImport(
         });
       }
     }
+    const done = await db.one<CatalogImportRow>(
+      `UPDATE catalog_imports SET status = 'done', finished_at = now(), retired_offers = $2,
+              rows_total = $3, rows_imported = $4, rows_skipped = $5, price_changes = $6,
+              new_products = $7, unavailable_rows = $8, sources = $9::text[], heartbeat_at = now()
+       WHERE id = $1 RETURNING *`,
+      [importId, retired, c.total, c.imported, c.skipped, c.priceChanges, c.newProducts, c.unavailable, sources],
+    );
+    const dto = mapImport(done);
+    opts.onProgress?.(dto);
     return dto;
   } catch (err) {
     const code = (err as { code?: string }).code;

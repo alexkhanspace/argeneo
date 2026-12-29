@@ -145,7 +145,29 @@ async function releaseXlsx(sheets: AsyncIterator<unknown>, current: unknown): Pr
   await Promise.all(copies.map((p) => fs.promises.rm(p, { force: true }).catch(() => undefined)));
 }
 
+/**
+ * Lecture en flux d'un .xlsx, avec nouvel essai si exceljs échoue au démarrage sur une course
+ * interne (« Cannot read properties of undefined (reading 'sheets') » : feuille rencontrée avant le
+ * classeur dans l'archive, aléatoire) — jamais après la première ligne lue.
+ */
 async function* readXlsx(filePath: string): AsyncGenerator<string[]> {
+  for (let attempt = 1; ; attempt++) {
+    let yielded = false;
+    try {
+      for await (const record of readXlsxOnce(filePath)) {
+        yielded = true;
+        yield record;
+      }
+      return;
+    } catch (err) {
+      const racy = /reading 'sheets'/.test((err as Error)?.message ?? '');
+      if (yielded || !racy || attempt >= 4) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 40 * attempt));
+    }
+  }
+}
+
+async function* readXlsxOnce(filePath: string): AsyncGenerator<string[]> {
   const ExcelJS = await loadExcelJs();
   let reader: InstanceType<ExcelJsModule['stream']['xlsx']['WorkbookReader']>;
   try {
