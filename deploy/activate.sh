@@ -285,6 +285,11 @@ main() {
   log "nginx"
   reload_nginx
   check_vhost
+  log "Assistant IA"
+  # Information seulement (jamais bloquant) ; le message ne contient aucun secret.
+  if [[ -x /usr/local/bin/kourses-cli ]]; then
+    timeout 90 /usr/local/bin/kourses-cli ai-check 2>&1 | grep -E '^Gemini' | tail -n 1 || warn "Test de Gemini impossible."
+  fi
   log "Kourses ${version} est en service."
 }
 

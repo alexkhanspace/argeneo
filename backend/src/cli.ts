@@ -8,12 +8,26 @@ import path from 'node:path';
 import { loadConfig } from './config';
 import { createDb } from './db/pool';
 import { runMigrations } from './db/migrate';
+import { bootstrapGemini } from './services/gemini/bootstrap';
+import { silentGeminiLogger } from './services/gemini/rest';
 import { importCatalogFile } from './modules/catalog/import';
 import { getActivePromoCounts } from './modules/catalog/service';
 
 type Command = (args: string[], ctx: { db: ReturnType<typeof createDb> }) => Promise<void>;
 
 export const commands: Record<string, Command> = {
+  /** Vérifie l'accès à Gemini (clé API ou Vertex AI) ; n'affiche aucun secret. */
+  async 'ai-check'() {
+    const config = loadConfig();
+    const client = bootstrapGemini(config, silentGeminiLogger);
+    const mode = config.geminiApiKey ? 'clé API' : config.geminiVertex ? `Vertex AI (${config.geminiVertex.location})` : 'non configuré';
+    if (!client.configured) {
+      console.log(`Gemini : non configuré (${mode}).`);
+      return;
+    }
+    const res = await client.check();
+    console.log(`Gemini [${mode}, modèle ${client.model}] : ${res.ok ? 'OK' : 'ÉCHEC'} — ${res.message}`);
+  },
   async migrate(_args, { db }) {
     const applied = await runMigrations(db, console.log);
     console.log(applied.length ? `${applied.length} migration(s) appliquée(s).` : 'Base à jour.');
@@ -99,12 +113,15 @@ async function main() {
   }
   const db = createDb(loadConfig().databaseUrl, 2);
   try {
-    await runMigrations(db);
+    // ai-check n'a pas besoin de la base (et ne doit pas migrer).
+    if (!NO_DB_COMMANDS.has(name)) await runMigrations(db);
     await cmd(args, { db });
   } finally {
     await db.close();
   }
 }
+
+const NO_DB_COMMANDS = new Set(['ai-check']);
 
 main().catch((err) => {
   console.error(err);
