@@ -100,6 +100,33 @@ describe('client REST en mode Vertex AI', () => {
     expect(seen[0].headers['x-goog-api-key']).toBeUndefined();
   });
 
+  it('format de réponse : sans limites de longueur (refusées par Vertex AI), noms de propriétés intacts', async () => {
+    const bodies: { generationConfig: { responseJsonSchema: unknown } }[] = [];
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      bodies.push(JSON.parse(String(init.body)));
+      return okText('{"maxItems":["a"],"title":"x"}');
+    }) as unknown as typeof fetch;
+    const client = createRestGemini({
+      vertex: { project: 'p', location: 'global', tokenProvider },
+      model: 'gemini-3.5-flash',
+      imageModel: 'gemini-2.5-flash-image',
+      fetchImpl,
+      logger: silentGeminiLogger,
+    });
+    await client.generateJson({
+      label: 't',
+      parts: 'x',
+      schema: {
+        type: 'object',
+        properties: { title: { type: 'string', maxLength: 120 }, maxItems: { type: 'array', items: { type: 'string' }, maxItems: 3, minItems: 1 } },
+      },
+    });
+    expect(bodies[0].generationConfig.responseJsonSchema).toEqual({
+      type: 'object',
+      properties: { title: { type: 'string' }, maxItems: { type: 'array', items: { type: 'string' } } },
+    });
+  });
+
   it('modèle introuvable : essaie « global » puis le modèle de repli, et s’en souvient', async () => {
     const urls: string[] = [];
     const fetchImpl = (async (url: string) => {

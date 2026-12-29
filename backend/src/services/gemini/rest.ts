@@ -33,7 +33,7 @@ import type {
   GenerateTextOptions,
   JsonSchema,
 } from './index';
-import { describeSchemaForPrompt, toGeminiSchema, toResponseJsonSchema } from './schema';
+import { describeSchemaForPrompt, toGeminiSchema, toResponseJsonSchema, withoutLengthLimits } from './schema';
 import { VertexAuthError, type TokenProvider } from './vertex-auth';
 
 export const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
@@ -666,8 +666,10 @@ export class RestGeminiClient implements GeminiClient {
     if (mode === 'none') userParts.push({ text: schemaInstruction(opts.schema) });
     if (correction) userParts.push({ text: correction });
     const generationConfig: Record<string, unknown> = { responseMimeType: 'application/json' };
-    if (mode === 'json') generationConfig.responseJsonSchema = toResponseJsonSchema(opts.schema);
-    else if (mode === 'openapi') generationConfig.responseSchema = toGeminiSchema(opts.schema);
+    // Vertex AI refuse les limites de longueur (400 générique) : retirées, la validation les vérifie.
+    const fit = <S>(x: S): S => (this.vertex ? withoutLengthLimits(x) : x);
+    if (mode === 'json') generationConfig.responseJsonSchema = fit(toResponseJsonSchema(opts.schema));
+    else if (mode === 'openapi') generationConfig.responseSchema = fit(toGeminiSchema(opts.schema));
     if (opts.temperature !== undefined) generationConfig.temperature = opts.temperature;
     const thinking = opts.thinking && !this.noThinkingConfig.has(model) ? thinkingConfigFor(model, opts.thinking) : null;
     if (thinking) generationConfig.thinkingConfig = thinking;

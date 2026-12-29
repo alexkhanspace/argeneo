@@ -287,6 +287,26 @@ export function toResponseJsonSchema(schema: JsonSchema): JsonSchema {
   return rest;
 }
 
+/**
+ * Copie d'un schéma sans limites de longueur (minLength, maxLength, minItems, maxItems) : Vertex AI
+ * refuse ces mots-clés (« Request contains an invalid argument. », 400). Les limites restent
+ * vérifiées par la validation de la réponse (zod). Les noms de propriétés ne sont jamais touchés.
+ */
+export function withoutLengthLimits<T>(schema: T): T {
+  const strip = (x: unknown): unknown => {
+    if (Array.isArray(x)) return x.map(strip);
+    if (!x || typeof x !== 'object') return x;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(x)) {
+      if (LENGTH_KEYWORDS.has(k) && typeof v === 'number') continue;
+      out[k] = strip(v);
+    }
+    return out;
+  };
+  return strip(schema) as T;
+}
+const LENGTH_KEYWORDS = new Set(['minLength', 'maxLength', 'minItems', 'maxItems']);
+
 /** Rendu compact du schéma pour le décrire dans le texte du prompt (mode sans schéma). */
 export function describeSchemaForPrompt(schema: JsonSchema): string {
   return JSON.stringify(toResponseJsonSchema(schema));

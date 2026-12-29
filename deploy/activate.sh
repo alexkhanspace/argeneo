@@ -288,7 +288,7 @@ main() {
   log "Assistant IA"
   # Information seulement (jamais bloquant) ; le message ne contient aucun secret.
   if [[ -x /usr/local/bin/kourses-cli ]]; then
-    timeout 300 /usr/local/bin/kourses-cli ai-check --probe --bisect 2>&1 | grep -E '^Gemini' | tail -n 25 || warn "Test de Gemini impossible."
+    timeout 180 /usr/local/bin/kourses-cli ai-check --probe 2>&1 | grep -E '^Gemini' | tail -n 10 || warn "Test de Gemini impossible."
   fi
   # Appels des 3 derniers jours (étiquettes, raisons d'échec, durées : aucune donnée du foyer).
   if [[ -f "${SCRIPT_DIR}/bin/gemini-journal-summary.mjs" ]]; then
